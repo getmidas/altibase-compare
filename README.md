@@ -99,7 +99,17 @@ java -jar build/libs/altibase-schema-diff.jar \
 
 ### Caching
 
-Schema extraction can be slow on large databases. Snapshots are cached locally by default:
+Schema extraction can be slow on large databases (minutes per server). The cache is split into small parts, one file per schema and object type, and each part is written as soon as it is extracted:
+
+```
+~/.altibase-schema-diff/cache/<server>_<port>_<db>/
+  _schemas.json
+  APP_A.tables.json   APP_A.indexes.json   APP_A.constraints.json   APP_A.triggers.json
+  APP_A.procedures.json   APP_A.sequences.json   APP_A.views.json
+  APP_B.tables.json ...
+```
+
+If a run dies half way (connection lost, timeout, Ctrl-C), everything it finished is kept; the next run only extracts what is missing or expired. A run whose parts are all cached does not connect at all. A part that was only partly extracted (a failure was logged and skipped) is not cached, so it is retried. Changing `--schemas` reuses the parts already cached for the other schemas.
 
 ```bash
 # custom cache directory and TTL
@@ -109,15 +119,17 @@ java -jar build/libs/altibase-schema-diff.jar \
   --cache-dir /tmp/schema-cache \
   --cache-ttl 7200
 
+# ignore the cached parts but write fresh ones
+java -jar build/libs/altibase-schema-diff.jar ... --refresh-cache
+
 # skip the cache entirely
-java -jar build/libs/altibase-schema-diff.jar \
-  --source-server 192.168.1.1 \
-  --target-server 192.168.1.2 \
-  --no-cache
+java -jar build/libs/altibase-schema-diff.jar ... --no-cache
 ```
 
 Default cache directory: `~/.altibase-schema-diff/cache/`  
-Default TTL: 3600 seconds
+Default TTL: 3600 seconds (per part)
+
+Cache files from earlier versions (`<server>_<port>_<db>.json`, one file per server) are no longer read and can be deleted.
 
 ### Exit codes
 

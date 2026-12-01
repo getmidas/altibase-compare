@@ -119,30 +119,24 @@ public class Main implements Callable<Integer> {
     }
 
     private SchemaSnapshot loadOrExtract(ConnectionConfig config, Set<String> schemaFilter, SchemaCache cache) {
-        if (cache != null && !refreshCache) {
-            SchemaSnapshot cached = cache.load(config);
-            if (cached != null) return cached;
-        }
-
-        SchemaSnapshot snapshot = null;
-        try (Connection conn = connect(config)) {
-            conn.setReadOnly(true);
-            try (var stmt = conn.createStatement()) {
-                stmt.execute("exec set_client_info('altibase-schema-diff')");
-            } catch (SQLException ignored) {}
-
-            SchemaExtractor extractor = new SchemaExtractor(conn, config, schemaFilter);
-            snapshot = extractor.extract();
+        // The connection is opened only when a part is not in the cache, and every
+        // finished part is cached at once, so a failed run resumes where it stopped.
+        try (SchemaExtractor extractor = new SchemaExtractor(() -> openReadOnly(config), config, schemaFilter)) {
+            return extractor.extract(cache);
         } catch (SQLException e) {
             log.error("Failed to extract schema from {}: {}", config.label(), e.getMessage());
             System.err.println("ERROR: Cannot connect to " + config.label() + ": " + e.getMessage());
             return null;
         }
+    }
 
-        if (cache != null && snapshot != null) {
-            cache.save(config, snapshot);
-        }
-        return snapshot;
+    private Connection openReadOnly(ConnectionConfig config) throws SQLException {
+        Connection conn = connect(config);
+        conn.setReadOnly(true);
+        try (var stmt = conn.createStatement()) {
+            stmt.execute("exec set_client_info('altibase-schema-diff')");
+        } catch (SQLException ignored) {}
+        return conn;
     }
 
     private Connection connect(ConnectionConfig config) throws SQLException {
@@ -186,7 +180,7 @@ public class Main implements Callable<Integer> {
         if (dir == null) {
             dir = Path.of(System.getProperty("user.home"), ".altibase-schema-diff", "cache");
         }
-        return new SchemaCache(dir, Duration.ofSeconds(cacheTtlSeconds));
+        return new SchemaCache(dir, Duration.ofSeconds(cacheTtlSeconds), !refreshCache);
     }
 
     public static void main(String[] args) {

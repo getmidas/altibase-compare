@@ -9,73 +9,113 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 
-public class SchemaExtractor {
+public class SchemaExtractor implements AutoCloseable {
+
+    /** Opens the connection the first time it is needed, so a fully cached run never connects. */
+    @FunctionalInterface
+    public interface ConnectionSource {
+        Connection open() throws SQLException;
+    }
+
+    @FunctionalInterface
+    interface SqlSupplier<T> {
+        T get() throws SQLException;
+    }
 
     private static final Logger log = LoggerFactory.getLogger(SchemaExtractor.class);
 
-    private final Connection connection;
+    private final ConnectionSource source;
+    private Connection connection;
+    private final boolean ownsConnection;
     private final ConnectionConfig config;
     private final Set<String> schemaFilter;
 
+    /** Failures that were logged and skipped; a part extracted while this grew is incomplete. */
+    private int softFailures;
+    private int partsReused;
+    private int partsExtracted;
+
     public SchemaExtractor(Connection connection, ConnectionConfig config, Set<String> schemaFilter) {
+        this.source = null;
         this.connection = connection;
+        this.ownsConnection = false;
         this.config = config;
         this.schemaFilter = schemaFilter;
     }
 
+    public SchemaExtractor(ConnectionSource source, ConnectionConfig config, Set<String> schemaFilter) {
+        this.source = source;
+        this.ownsConnection = true;
+        this.config = config;
+        this.schemaFilter = schemaFilter;
+    }
+
+    private Connection conn() throws SQLException {
+        if (connection == null) {
+            connection = source.open();
+        }
+        return connection;
+    }
+
+    /** Closes the connection if this extractor opened it. */
+    @Override
+    public void close() {
+        if (ownsConnection && connection != null) {
+            try {
+                connection.close();
+            } catch (SQLException ignored) {
+            }
+            connection = null;
+        }
+    }
+
     public SchemaSnapshot extract() throws SQLException {
+        return extract(null);
+    }
+
+    /**
+     * Extracts the schema, schema by schema and object type by object type. With a
+     * cache every finished part is stored at once and parts already cached are
+     * reused, so a failed run is resumed rather than repeated.
+     */
+    public SchemaSnapshot extract(SchemaCache cache) throws SQLException {
         Instant start = Instant.now();
         log.info("Extracting schema from {}", config.label());
 
-        List<String> schemas = extractSchemas();
+        List<String> schemas = schemaNames(cache);
         log.info("Found {} schema(s): {}", schemas.size(), schemas);
 
-        List<TableInfo> tables = extractTables(schemas);
-        log.info("Found {} table(s)", tables.size());
+        List<TableInfo> tables = new ArrayList<>();
+        List<IndexInfo> indexes = new ArrayList<>();
+        List<ConstraintInfo> constraints = new ArrayList<>();
+        List<TriggerInfo> triggers = new ArrayList<>();
+        List<ProcedureInfo> procedures = new ArrayList<>();
+        List<SequenceInfo> sequences = new ArrayList<>();
+        List<ViewInfo> views = new ArrayList<>();
 
-        List<IndexInfo> indexes = extractIndexes(tables);
-        log.info("Found {} index(es)", indexes.size());
+        for (String schema : schemas) {
+            Instant schemaStart = Instant.now();
+            List<String> one = List.of(schema);
 
-        List<ConstraintInfo> constraints;
-        try {
-            constraints = extractConstraints(schemas);
-            log.info("Found {} constraint(s)", constraints.size());
-        } catch (SQLException e) {
-            log.warn("Failed to extract constraints (SYS_CONSTRAINTS_ not available?), skipping: {}", e.getMessage());
-            constraints = List.of();
+            List<TableInfo> schemaTables = part(cache, schema, SchemaCache.Part.TABLES, TableInfo.class, () -> extractTables(one), true);
+            tables.addAll(schemaTables);
+            indexes.addAll(part(cache, schema, SchemaCache.Part.INDEXES, IndexInfo.class, () -> extractIndexes(schemaTables), false));
+            constraints.addAll(part(cache, schema, SchemaCache.Part.CONSTRAINTS, ConstraintInfo.class, () -> extractConstraints(one), false));
+            triggers.addAll(part(cache, schema, SchemaCache.Part.TRIGGERS, TriggerInfo.class, () -> extractTriggers(one), false));
+            procedures.addAll(part(cache, schema, SchemaCache.Part.PROCEDURES, ProcedureInfo.class, () -> extractProcedures(one), false));
+
+            sequences.addAll(part(cache, schema, SchemaCache.Part.SEQUENCES, SequenceInfo.class, () -> sequencesOf(schema), false));
+
+            views.addAll(part(cache, schema, SchemaCache.Part.VIEWS, ViewInfo.class, () -> extractViews(one), false));
+            log.debug("Schema {} done in {}ms", schema, Duration.between(schemaStart, Instant.now()).toMillis());
         }
 
-        List<TriggerInfo> triggers;
-        try {
-            triggers = extractTriggers(schemas);
-            log.info("Found {} trigger(s)", triggers.size());
-        } catch (SQLException e) {
-            log.warn("Failed to extract triggers (SYS_TRIGGERS_ not available?), skipping: {}", e.getMessage());
-            triggers = List.of();
-        }
-
-        List<ProcedureInfo> procedures;
-        try {
-            procedures = extractProcedures(schemas);
-            log.info("Found {} procedure/function(s)", procedures.size());
-        } catch (SQLException e) {
-            log.warn("Failed to extract procedures (SYS_PROCEDURES_ not available?), skipping: {}", e.getMessage());
-            procedures = List.of();
-        }
-
-        List<SequenceInfo> sequences = extractSequences();
-        log.info("Found {} sequence(s)", sequences.size());
-
-        List<ViewInfo> views;
-        try {
-            views = extractViews(schemas);
-            log.info("Found {} view(s)", views.size());
-        } catch (SQLException e) {
-            log.warn("Failed to extract views (SYS_VIEWS_ not available?), skipping: {}", e.getMessage());
-            views = List.of();
-        }
-
+        log.info("Found {} table(s), {} index(es), {} constraint(s), {} trigger(s), {} procedure/function(s), {} sequence(s), {} view(s)",
+                tables.size(), indexes.size(), constraints.size(), triggers.size(), procedures.size(), sequences.size(), views.size());
         long elapsed = Duration.between(start, Instant.now()).toMillis();
+        if (cache != null) {
+            log.info("Cache: {} part(s) reused, {} extracted", partsReused, partsExtracted);
+        }
         log.info("Schema extraction completed in {}ms from {}", elapsed, config.label());
 
         return new SchemaSnapshot(
@@ -84,21 +124,31 @@ public class SchemaExtractor {
         );
     }
 
-    private List<String> extractSchemas() throws SQLException {
+    /** One query lists the sequences of every schema; it runs the first time a schema's sequences are not cached. */
+    private List<SequenceInfo> allSequences;
+
+    private List<SequenceInfo> sequencesOf(String schema) {
+        if (allSequences == null) {
+            allSequences = extractSequences();
+        }
+        return allSequences.stream().filter(sq -> sq.schema().equalsIgnoreCase(schema)).toList();
+    }
+
+    /** The schemas to compare: all non-system schemas (cached), narrowed by the filter. */
+    private List<String> schemaNames(SchemaCache cache) throws SQLException {
+        List<String> all = cache == null ? null : cache.loadSchemas(config).orElse(null);
+        if (all == null) {
+            all = extractAllSchemas();
+            if (cache != null) cache.saveSchemas(config, all);
+        }
         List<String> result = new ArrayList<>();
         List<String> skipped = new ArrayList<>();
-        String sql = "SELECT USER_ID, USER_NAME FROM SYSTEM_.SYS_USERS_ WHERE USER_ID > 1 ORDER BY USER_NAME";
-        try (Statement stmt = connection.createStatement();
-             ResultSet rs = stmt.executeQuery(sql)) {
-            while (rs.next()) {
-                int userId = rs.getInt(1);
-                String name = rs.getString(2).trim();
-                if (schemaFilter.isEmpty() || schemaFilter.contains(name.toUpperCase())) {
-                    result.add(name);
-                    log.debug("  schema: {} (USER_ID={})", name, userId);
-                } else {
-                    skipped.add(name);
-                }
+        for (String name : all) {
+            if (schemaFilter.isEmpty() || schemaFilter.contains(name.toUpperCase())) {
+                result.add(name);
+                log.debug("  schema: {}", name);
+            } else {
+                skipped.add(name);
             }
         }
         if (!skipped.isEmpty()) {
@@ -107,9 +157,57 @@ public class SchemaExtractor {
         return result;
     }
 
+    /**
+     * One part of one schema: from the cache when fresh, otherwise extracted and
+     * stored at once. A part that was only partly extracted (a failure was logged
+     * and skipped) is returned but not cached, so it is retried next time.
+     *
+     * @param required whether a SQL failure aborts the run (tables) or only skips the part
+     */
+    <T> List<T> part(SchemaCache cache, String schema, SchemaCache.Part part, Class<T> type,
+                     SqlSupplier<List<T>> extract, boolean required) throws SQLException {
+        if (cache != null) {
+            Optional<List<T>> hit = cache.load(config, schema, part, type);
+            if (hit.isPresent()) {
+                partsReused++;
+                log.debug("  {} {}: cached ({} item(s))", schema, part.name().toLowerCase(), hit.get().size());
+                return hit.get();
+            }
+        }
+
+        int failuresBefore = softFailures;
+        List<T> items;
+        try {
+            items = extract.get();
+        } catch (SQLException e) {
+            if (required) throw e;
+            log.warn("Failed to extract {} of schema {} (not available?), skipping: {}", part.name().toLowerCase(), schema, e.getMessage());
+            return List.of();
+        }
+        partsExtracted++;
+        if (softFailures != failuresBefore) {
+            log.warn("{} of schema {} is incomplete and will not be cached", part.name().toLowerCase(), schema);
+        } else if (cache != null) {
+            cache.save(config, schema, part, items);
+        }
+        return items;
+    }
+
+    private List<String> extractAllSchemas() throws SQLException {
+        List<String> result = new ArrayList<>();
+        String sql = "SELECT USER_ID, USER_NAME FROM SYSTEM_.SYS_USERS_ WHERE USER_ID > 1 ORDER BY USER_NAME";
+        try (Statement stmt = conn().createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                result.add(rs.getString(2).trim());
+            }
+        }
+        return result;
+    }
+
     private List<TableInfo> extractTables(List<String> schemas) throws SQLException {
         List<TableInfo> tables = new ArrayList<>();
-        DatabaseMetaData meta = connection.getMetaData();
+        DatabaseMetaData meta = conn().getMetaData();
 
         for (String schema : schemas) {
             Instant schemaStart = Instant.now();
@@ -157,9 +255,10 @@ public class SchemaExtractor {
         List<IndexInfo> result = new ArrayList<>();
         DatabaseMetaData meta;
         try {
-            meta = connection.getMetaData();
+            meta = conn().getMetaData();
         } catch (SQLException e) {
             log.warn("Failed to extract indexes, skipping: {}", e.getMessage());
+            softFailures++;
             return List.of();
         }
 
@@ -192,6 +291,7 @@ public class SchemaExtractor {
             }
         } catch (SQLException e) {
             log.warn("Failed to extract indexes for {}.{}, skipping table: {}", schema, tableName, e.getMessage());
+            softFailures++;
             return List.of();
         }
 
@@ -236,7 +336,7 @@ public class SchemaExtractor {
 
         for (String schema : schemas) {
             int count = 0;
-            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            try (PreparedStatement ps = conn().prepareStatement(sql)) {
                 ps.setString(1, schema);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -273,7 +373,7 @@ public class SchemaExtractor {
                 WHERE CC.CONSTRAINT_ID = ?
                 ORDER BY CC.CONSTRAINT_COL_ORDER
                 """;
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        try (PreparedStatement ps = conn().prepareStatement(sql)) {
             ps.setLong(1, constraintId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -310,7 +410,7 @@ public class SchemaExtractor {
 
         for (String schema : schemas) {
             int count = 0;
-            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            try (PreparedStatement ps = conn().prepareStatement(sql)) {
                 ps.setString(1, schema);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -340,7 +440,7 @@ public class SchemaExtractor {
     private String extractTriggerSource(long triggerOid) throws SQLException {
         StringBuilder sb = new StringBuilder();
         String sql = "SELECT SUBSTRING FROM SYSTEM_.SYS_TRIGGER_STRINGS_ WHERE TRIGGER_OID = ? ORDER BY SEQNO";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        try (PreparedStatement ps = conn().prepareStatement(sql)) {
             ps.setLong(1, triggerOid);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -365,7 +465,7 @@ public class SchemaExtractor {
 
         for (String schema : schemas) {
             int count = 0;
-            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            try (PreparedStatement ps = conn().prepareStatement(sql)) {
                 ps.setString(1, schema);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -387,7 +487,7 @@ public class SchemaExtractor {
     private String extractProcedureSource(long procOid) throws SQLException {
         StringBuilder sb = new StringBuilder();
         String sql = "SELECT PARSE FROM SYSTEM_.SYS_PROC_PARSE_ WHERE PROC_OID = ? ORDER BY SEQ_NO";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        try (PreparedStatement ps = conn().prepareStatement(sql)) {
             ps.setLong(1, procOid);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -405,6 +505,7 @@ public class SchemaExtractor {
             return applySchemaFilter(result);
         } catch (SQLException e) {
             log.warn("Failed to extract sequences: {}", e.getMessage());
+            softFailures++;
             return List.of();
         }
     }
@@ -418,7 +519,7 @@ public class SchemaExtractor {
                 WHERE T.TABLE_TYPE = 'S' AND U.USER_ID > 1
                 ORDER BY U.USER_NAME, T.TABLE_NAME
                 """;
-        try (Statement stmt = connection.createStatement();
+        try (Statement stmt = conn().createStatement();
              ResultSet rs = stmt.executeQuery(sql)) {
             while (rs.next()) {
                 String user = rs.getString(1).trim();
@@ -452,7 +553,7 @@ public class SchemaExtractor {
 
         for (String schema : schemas) {
             int count = 0;
-            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            try (PreparedStatement ps = conn().prepareStatement(sql)) {
                 ps.setString(1, schema);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -473,7 +574,7 @@ public class SchemaExtractor {
     private String extractViewSource(long viewId) {
         StringBuilder sb = new StringBuilder();
         String sql = "SELECT PARSE FROM SYSTEM_.SYS_VIEW_PARSE_ WHERE VIEW_ID = ? ORDER BY SEQ_NO";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        try (PreparedStatement ps = conn().prepareStatement(sql)) {
             ps.setLong(1, viewId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -483,6 +584,7 @@ public class SchemaExtractor {
             }
         } catch (SQLException e) {
             log.debug("Could not get view source for VIEW_ID={}: {}", viewId, e.getMessage());
+            softFailures++;
         }
         return sb.toString();
     }
