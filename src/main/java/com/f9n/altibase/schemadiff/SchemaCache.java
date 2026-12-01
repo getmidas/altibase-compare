@@ -12,6 +12,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 /**
  * Caches a server's schema in small parts, one file per schema and object type
@@ -38,6 +40,8 @@ public class SchemaCache {
     private final Duration ttl;
     private final boolean readEnabled;
     private final Gson gson;
+    /** The oldest part read from the cache, per server directory: how old the data being compared is. */
+    private final ConcurrentMap<Path, Instant> oldestRead = new ConcurrentHashMap<>();
 
     public SchemaCache(Path cacheDir, Duration ttl) {
         this(cacheDir, ttl, true);
@@ -71,6 +75,11 @@ public class SchemaCache {
         write(partFile(config, schema, part), items);
     }
 
+    /** When the oldest part read from the cache for this server was extracted, if any was read. */
+    public Optional<Instant> oldestRead(ConnectionConfig config) {
+        return Optional.ofNullable(oldestRead.get(dir(config)));
+    }
+
     private <T> Optional<List<T>> read(Path file, Class<T> type) {
         if (!readEnabled || !Files.exists(file)) {
             return Optional.empty();
@@ -86,6 +95,9 @@ public class SchemaCache {
             }
             Type listType = TypeToken.getParameterized(List.class, type).getType();
             List<T> items = gson.fromJson(pf.items, listType);
+            if (items != null) {
+                oldestRead.merge(file.getParent(), pf.extractedAt, (a, b) -> a.isBefore(b) ? a : b);
+            }
             return Optional.ofNullable(items);
         } catch (Exception e) {
             log.warn("Failed to read cache part {}: {}", file.getFileName(), e.getMessage());

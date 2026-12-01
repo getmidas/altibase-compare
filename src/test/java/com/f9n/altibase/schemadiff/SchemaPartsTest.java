@@ -157,4 +157,32 @@ class SchemaPartsTest {
             assertEquals(List.of("APP_A", "APP_B"), extractor.extract(cache).schemas());
         }
     }
+
+    @Test
+    void theSnapshotIsAsOldAsTheOldestPartServedFromTheCache() throws Exception {
+        SchemaCache cache = cache();
+        cache.saveSchemas(config, List.of("APP_A"));
+        for (Part part : Part.values()) {
+            cache.save(config, "APP_A", part, List.of());
+        }
+        // age one part: rewrite its file with an old timestamp
+        java.nio.file.Path file = cache.partFile(config, "APP_A", Part.VIEWS);
+        String old = "2026-01-01T00:00:00Z";
+        java.nio.file.Files.writeString(file, java.nio.file.Files.readString(file).replaceFirst("\"extractedAt\": \"[^\"]+\"", "\"extractedAt\": \"" + old + "\""));
+
+        SchemaCache reader = new SchemaCache(dir, Duration.ofDays(3650));
+        try (SchemaExtractor extractor = new SchemaExtractor(() -> { throw new SQLException("must not connect"); }, config, Set.of())) {
+            assertEquals(java.time.Instant.parse(old), extractor.extract(reader).extractedAt());
+        }
+    }
+
+    @Test
+    void aSnapshotOfJustWrittenPartsIsNotOlderThanTheirWriting() throws Exception {
+        java.time.Instant before = java.time.Instant.now();
+        SchemaCache cache = cache();
+        cache.saveSchemas(config, List.of());
+        try (SchemaExtractor extractor = new SchemaExtractor(() -> { throw new SQLException("must not connect"); }, config, Set.of())) {
+            assertFalse(extractor.extract(cache).extractedAt().isBefore(before));
+        }
+    }
 }
