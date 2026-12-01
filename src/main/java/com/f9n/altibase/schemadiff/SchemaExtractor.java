@@ -118,9 +118,16 @@ public class SchemaExtractor implements AutoCloseable {
         }
         log.info("Schema extraction completed in {}ms from {}", elapsed, config.label());
 
+        // Parts served from the cache are older than this run: the snapshot is as old as its oldest part.
+        Instant extractedAt = Instant.now();
+        if (cache != null) {
+            Instant oldest = cache.oldestRead(config).orElse(extractedAt);
+            if (oldest.isBefore(extractedAt)) extractedAt = oldest;
+        }
+
         return new SchemaSnapshot(
                 config.server(), config.port(), config.database(),
-                Instant.now(), schemas, tables, indexes, constraints, triggers, procedures, sequences, views
+                extractedAt, schemas, tables, indexes, constraints, triggers, procedures, sequences, views
         );
     }
 

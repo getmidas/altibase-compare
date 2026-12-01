@@ -131,6 +131,59 @@ Default TTL: 3600 seconds (per part)
 
 Cache files from earlier versions (`<server>_<port>_<db>.json`, one file per server) are no longer read and can be deleted.
 
+### Output formats
+
+`--format` chooses how the report is written to stdout:
+
+| Format | Use |
+|---|---|
+| `text` (default) | Colored terminal output |
+| `markdown` (`md`) | Source / Destination tables and fenced `diff` blocks, for reading and for pasting into a wiki, an issue or a chat |
+| `json` | Stable structure for tools and scripts |
+
+```bash
+java -jar build/libs/altibase-schema-diff.jar ... --format markdown > report.md
+java -jar build/libs/altibase-schema-diff.jar ... --format json | jq '.summary'
+```
+
+"Source" is the first server given and "Destination" the second. `--source-label` / `--target-label` (env `ALTIBASE_SOURCE_LABEL` / `ALTIBASE_TARGET_LABEL`) show a name, such as a host name, next to each server's address in the markdown and json reports.
+
+The markdown report shows column changes as a table:
+
+```
+| Column | Change | Source | Destination |
+|---|---|---|---|
+| `STATUS` | type | `VARCHAR(20)` | `VARCHAR(50)` |
+| `NEW_COLUMN` | added | — | `VARCHAR(100)` |
+```
+
+and source code differences (procedures, functions, triggers, views) as a diff block with `--- source:` / `+++ destination:` headers.
+
+The json report has this shape (`version` changes only when the shape does):
+
+```json
+{
+  "format": "altibase-schema-diff", "version": 1,
+  "source":      { "label": null, "server": "...", "port": 20300, "database": "mydb", "extractedAt": "..." },
+  "destination": { "label": null, "server": "...", "port": 20300, "database": "mydb", "extractedAt": "..." },
+  "identical": false,
+  "summary": {
+    "total": 3, "onlyInSource": 1, "onlyInDestination": 1, "different": 1,
+    "byCategory": { "table": { "total": 2, "onlyInSource": 1, "onlyInDestination": 1, "different": 0 } }
+  },
+  "differences": [
+    { "category": "table", "schema": "...", "object": "...", "type": "different",
+      "details": ["~ STATUS: type VARCHAR(20) → VARCHAR(50)"],
+      "changes": [ { "column": "STATUS", "property": "type", "source": "VARCHAR(20)", "destination": "VARCHAR(50)" } ] },
+    { "category": "function", "schema": "...", "object": "...", "type": "different",
+      "details": ["source code differs"], "changes": [],
+      "code": { "source": "...", "destination": "...", "diff": "--- source:... (unified diff)" } }
+  ]
+}
+```
+
+`type` is `only_in_source`, `only_in_destination` or `different`; `category` is one of `schema`, `table`, `index`, `constraint`, `trigger`, `procedure`, `function`, `sequence`, `view`. A column that exists on one side only has `null` on the other side. `extractedAt` is when the oldest part of that server's data was extracted, which can be older than the run when the data came from the cache.
+
 ### Exit codes
 
 | Code | Meaning |

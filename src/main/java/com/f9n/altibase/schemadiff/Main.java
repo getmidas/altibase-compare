@@ -77,6 +77,15 @@ public class Main implements Callable<Integer> {
     @Option(names = {"--refresh-cache"}, description = "Ignore existing cache but write new results", defaultValue = "false")
     private boolean refreshCache;
 
+    @Option(names = {"--format"}, description = "Report format: text (default), markdown (source/destination tables and diff blocks) or json (for tools and scripts)", defaultValue = "${ALTIBASE_FORMAT:-text}")
+    private String format;
+
+    @Option(names = {"--source-label"}, description = "Name shown for the source in a markdown or json report, e.g. its host name", defaultValue = "${ALTIBASE_SOURCE_LABEL:-}")
+    private String sourceLabel;
+
+    @Option(names = {"--target-label"}, description = "Name shown for the destination in a markdown or json report", defaultValue = "${ALTIBASE_TARGET_LABEL:-}")
+    private String targetLabel;
+
     @Option(names = {"--no-color"}, description = "Disable colored output", defaultValue = "false")
     private boolean noColor;
 
@@ -112,8 +121,17 @@ public class Main implements Callable<Integer> {
 
         DiffResult result = new SchemaDiffer().diff(sourceSnapshot, targetSnapshot);
 
-        boolean useColor = !noColor && System.console() != null;
-        new DiffPrinter(System.out, useColor).print(result);
+        if ("markdown".equalsIgnoreCase(format) || "md".equalsIgnoreCase(format)) {
+            new MarkdownPrinter(System.out, sourceLabel, targetLabel).print(result);
+        } else if ("json".equalsIgnoreCase(format)) {
+            new JsonPrinter(System.out, sourceLabel, targetLabel).print(result);
+        } else if ("text".equalsIgnoreCase(format)) {
+            boolean useColor = !noColor && System.console() != null;
+            new DiffPrinter(System.out, useColor).print(result);
+        } else {
+            System.err.println("ERROR: unknown --format '" + format + "' (use text, markdown or json)");
+            return 1;
+        }
 
         return result.hasDifferences() ? 2 : 0;
     }
