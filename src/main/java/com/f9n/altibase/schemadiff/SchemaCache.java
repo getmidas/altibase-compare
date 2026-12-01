@@ -1,75 +1,133 @@
 package com.f9n.altibase.schemadiff;
 
-import com.f9n.altibase.schemadiff.model.SchemaSnapshot;
 import com.google.gson.*;
+import com.google.gson.reflect.TypeToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.lang.reflect.Type;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.file.*;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 
+/**
+ * Caches a server's schema in small parts, one file per schema and object type
+ * ({@code <server>_<port>_<db>/<SCHEMA>.tables.json}, {@code .views.json}, ...),
+ * each written as soon as it has been extracted. An extraction that dies half
+ * way (connection lost, timeout, Ctrl-C) therefore keeps everything it finished,
+ * and the next run only extracts what is missing or expired.
+ */
 public class SchemaCache {
 
+    /** The object types a schema is split into. */
+    public enum Part {
+        TABLES, INDEXES, CONSTRAINTS, TRIGGERS, PROCEDURES, SEQUENCES, VIEWS;
+
+        String fileSuffix() {
+            return name().toLowerCase();
+        }
+    }
+
     private static final Logger log = LoggerFactory.getLogger(SchemaCache.class);
+    private static final String SCHEMAS_FILE = "_schemas.json";
 
     private final Path cacheDir;
     private final Duration ttl;
+    private final boolean readEnabled;
     private final Gson gson;
 
     public SchemaCache(Path cacheDir, Duration ttl) {
+        this(cacheDir, ttl, true);
+    }
+
+    /** With {@code readEnabled} false nothing is read back (refresh), but parts are still written. */
+    public SchemaCache(Path cacheDir, Duration ttl, boolean readEnabled) {
         this.cacheDir = cacheDir;
         this.ttl = ttl;
+        this.readEnabled = readEnabled;
         this.gson = new GsonBuilder()
                 .setPrettyPrinting()
                 .registerTypeAdapter(Instant.class, new InstantAdapter())
                 .create();
     }
 
-    public SchemaSnapshot load(ConnectionConfig config) {
-        Path file = cacheFile(config);
-        if (!Files.exists(file)) {
-            log.debug("No cache file: {}", file);
-            return null;
+    /** The names of all non-system schemas of the server, whatever the schema filter. */
+    public Optional<List<String>> loadSchemas(ConnectionConfig config) {
+        return read(dir(config).resolve(SCHEMAS_FILE), String.class);
+    }
+
+    public void saveSchemas(ConnectionConfig config, List<String> schemas) {
+        write(dir(config).resolve(SCHEMAS_FILE), schemas);
+    }
+
+    public <T> Optional<List<T>> load(ConnectionConfig config, String schema, Part part, Class<T> type) {
+        return read(partFile(config, schema, part), type);
+    }
+
+    public <T> void save(ConnectionConfig config, String schema, Part part, List<T> items) {
+        write(partFile(config, schema, part), items);
+    }
+
+    private <T> Optional<List<T>> read(Path file, Class<T> type) {
+        if (!readEnabled || !Files.exists(file)) {
+            return Optional.empty();
         }
-
         try {
-            String json = Files.readString(file);
-            SchemaSnapshot snapshot = gson.fromJson(json, SchemaSnapshot.class);
-            if (snapshot == null || snapshot.extractedAt() == null) return null;
+            PartFile pf = gson.fromJson(Files.readString(file), PartFile.class);
+            if (pf == null || pf.extractedAt == null || pf.items == null) return Optional.empty();
 
-            Duration age = Duration.between(snapshot.extractedAt(), Instant.now());
+            Duration age = Duration.between(pf.extractedAt, Instant.now());
             if (age.compareTo(ttl) > 0) {
-                log.info("Cache expired (age={}s, ttl={}s): {}", age.toSeconds(), ttl.toSeconds(), file);
-                return null;
+                log.debug("Cache part expired (age={}s, ttl={}s): {}", age.toSeconds(), ttl.toSeconds(), file.getFileName());
+                return Optional.empty();
             }
-
-            log.info("Using cached snapshot (age={}s): {}", age.toSeconds(), config.label());
-            return snapshot;
+            Type listType = TypeToken.getParameterized(List.class, type).getType();
+            List<T> items = gson.fromJson(pf.items, listType);
+            return Optional.ofNullable(items);
         } catch (Exception e) {
-            log.warn("Failed to read cache: {} error={}", file, e.getMessage());
-            return null;
+            log.warn("Failed to read cache part {}: {}", file.getFileName(), e.getMessage());
+            return Optional.empty();
         }
     }
 
-    public void save(ConnectionConfig config, SchemaSnapshot snapshot) {
-        Path file = cacheFile(config);
+    private void write(Path file, List<?> items) {
+        PartFile pf = new PartFile();
+        pf.extractedAt = Instant.now();
+        pf.items = gson.toJsonTree(items);
         try {
-            Files.createDirectories(cacheDir);
-            String json = gson.toJson(snapshot);
-            Files.writeString(file, json);
-            log.info("Cached snapshot: {}", file);
+            Files.createDirectories(file.getParent());
+            // Write to a temp file and move it into place, so a part is either
+            // complete or absent, even if the process is killed while writing.
+            Path tmp = Files.createTempFile(file.getParent(), file.getFileName().toString(), ".tmp");
+            try {
+                Files.writeString(tmp, gson.toJson(pf));
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
         } catch (IOException e) {
-            log.warn("Failed to write cache: {} error={}", file, e.getMessage());
+            log.warn("Failed to write cache part {}: {}", file.getFileName(), e.getMessage());
         }
     }
 
-    private Path cacheFile(ConnectionConfig config) {
-        String name = config.server().replace('.', '-') + "_" + config.port() + "_" + config.database() + ".json";
-        return cacheDir.resolve(name);
+    Path dir(ConnectionConfig config) {
+        return cacheDir.resolve(safe(config.server().replace('.', '-')) + "_" + config.port() + "_" + safe(config.database()));
+    }
+
+    Path partFile(ConnectionConfig config, String schema, Part part) {
+        return dir(config).resolve(safe(schema) + "." + part.fileSuffix() + ".json");
+    }
+
+    private static String safe(String s) {
+        return s.replaceAll("[^A-Za-z0-9_$.-]", "_");
+    }
+
+    private static class PartFile {
+        Instant extractedAt;
+        JsonElement items;
     }
 
     private static class InstantAdapter implements JsonSerializer<Instant>, JsonDeserializer<Instant> {
