@@ -10,6 +10,7 @@ import picocli.CommandLine.Command;
 import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
@@ -62,11 +63,19 @@ public class DataCommand implements Callable<Integer> {
     @Option(names = {"--only-differing"}, description = "Row compare only the tables whose counts differ", defaultValue = "false")
     private boolean onlyDiffering;
 
-    @Option(names = {"--max-diffs-per-table"}, description = "Stop a table's row compare after this many differences, 0 = no limit (default: ${DEFAULT-VALUE})", defaultValue = "100")
+    @Option(names = {"--max-diffs-per-table"}, description = "Stop a table's row compare after this many differences, 0 = no limit (default: ${DEFAULT-VALUE}). With --fix-sql the compare is never cut short; the limit only caps how many differences the report lists", defaultValue = "100")
     private int maxDiffsPerTable;
 
     @Option(names = {"--fetch-size"}, description = "JDBC fetch size for the row compare (default: ${DEFAULT-VALUE})", defaultValue = "5000")
     private int fetchSize;
+
+    @Option(names = {"--replicated-only"}, description = "Compare only the tables that are in an Altibase replication (on either server)", defaultValue = "false")
+    private boolean replicatedOnly;
+
+    @Option(names = {"--fix-sql"}, paramLabel = "FILE", description = {
+            "Also write the SQL that makes the TARGET equal the SOURCE: DELETE for rows only in the target, UPDATE for changed rows,",
+            "INSERT for rows only in the source. It is only written, never run, and it holds row values (customer data), so the file is readable by its owner only."})
+    private Path fixSql;
 
     @Option(names = {"--show-values"}, description = "Print column values in the report; by default only keys and column names", defaultValue = "false")
     private boolean showValues;
@@ -95,6 +104,14 @@ public class DataCommand implements Callable<Integer> {
         options.maxDiffsPerTable = maxDiffsPerTable;
         options.fetchSize = fetchSize;
         options.showValues = showValues;
+        options.replicatedOnly = replicatedOnly;
+        if (fixSql != null) {
+            if (noRowCompare) {
+                System.err.println("ERROR: --fix-sql needs the row based compare; do not combine it with --no-row-compare");
+                return 1;
+            }
+            options.fixSql = fixSql;
+        }
 
         ConnectionConfig sourceConfig = connection.source();
         ConnectionConfig targetConfig = connection.target();
@@ -104,6 +121,11 @@ public class DataCommand implements Callable<Integer> {
                     .run(source, target, connection.sourceName(), connection.targetName());
             System.out.print(ReportWriter.render(report));
             System.out.flush();
+            if (report.fix != null) {
+                System.err.println("Fix script written to " + report.fix.path() + ": " + report.fix.statements()
+                        + " statement(s). It holds row values; review it before running it on the target ("
+                        + connection.targetName() + ").");
+            }
             if (report.failedTables() > 0) {
                 System.err.println(report.failedTables()
                         + " table(s) could not be compared; see the Errors section of the report.");
@@ -111,6 +133,10 @@ public class DataCommand implements Callable<Integer> {
             }
             return report.totalDifferences() > 0 ? 2 : 0;
         } catch (SQLException e) {
+            log.error("Data compare failed: {}", e.getMessage());
+            System.err.println("ERROR: " + e.getMessage());
+            return 1;
+        } catch (CompareException e) {
             log.error("Data compare failed: {}", e.getMessage());
             System.err.println("ERROR: " + e.getMessage());
             return 1;

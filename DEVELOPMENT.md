@@ -29,6 +29,8 @@ Uses JUnit 5. Test sources live under `src/test/java/`. CI runs tests on every p
 
 Starts two Altibase servers with [Testcontainers](https://testcontainers.com/) from Altibase's own image [`altibase/a_plus_edition:7.3`](https://hub.docker.com/r/altibase/a_plus_edition) (`MODE=foreground`, which creates the database `mydb`; SYS password `manager`), loads the same tables into both with a few differences, and runs `data` and `schema` against them, through the Java API and through the command line. This is what checks the parts the H2 tests cannot: the JDBC catalog calls, primary keys, the server's sort order, NULLs and LOB columns.
 
+It also covers the replication report (replications are defined on both servers with `REPLICATION_PORT_NO=30000` but never started, there is no peer) and the fix script: the script generated for a set of tables is run on the target and the compare is run again, which must then show no differences.
+
 - Needs Docker. Without it the tests are skipped. The plain `./gradlew test` never needs Docker.
 - The image is linux/amd64 only. On Apple Silicon it runs emulated, so the first start is slow.
 - Use another version with `ALTIBASE_TEST_IMAGE=altibase/a_plus_edition:latest ./gradlew integrationTest`.

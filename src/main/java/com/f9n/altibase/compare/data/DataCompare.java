@@ -1,5 +1,7 @@
 package com.f9n.altibase.compare.data;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -54,8 +56,23 @@ public final class DataCompare {
             throws SQLException, InterruptedException {
         Instant start = Instant.now();
 
-        List<TableRef> sourceTables = select(catalog.listTables(source, options.schemas));
-        List<TableRef> targetTables = select(catalog.listTables(target, options.schemas));
+        List<TableRef> listedOnSource = select(catalog.listTables(source, options.schemas));
+        List<TableRef> listedOnTarget = select(catalog.listTables(target, options.schemas));
+
+        Replications sourceRepl = readReplications(source, "source");
+        Replications targetRepl = readReplications(target, "target");
+        if (options.replicatedOnly) {
+            if (sourceRepl == null || targetRepl == null) {
+                throw new SQLException("--replicated-only needs the replication meta tables "
+                        + "(SYSTEM_.SYS_REPL_ITEMS_, SYSTEM_.SYS_REPLICATIONS_), which could not be read on both servers");
+            }
+            listedOnSource = inReplication(listedOnSource, sourceRepl, targetRepl);
+            listedOnTarget = inReplication(listedOnTarget, sourceRepl, targetRepl);
+            log.info("--replicated-only: " + listedOnSource.size() + " table(s) on the source and " + listedOnTarget.size()
+                    + " on the target are in a replication.");
+        }
+        List<TableRef> sourceTables = listedOnSource;
+        List<TableRef> targetTables = listedOnTarget;
         Set<TableRef> onSource = new HashSet<>(sourceTables);
         Set<TableRef> onTarget = new HashSet<>(targetTables);
         Set<TableRef> all = new TreeSet<>(sourceTables);
@@ -82,29 +99,100 @@ public final class DataCompare {
 
         List<TableResult> results = new ArrayList<>();
         for (TableRef t : all) {
-            results.add(summarizeCounts(t, onSource.contains(t), onTarget.contains(t), sourceCounts, targetCounts));
+            TableResult r = summarizeCounts(t, onSource.contains(t), onTarget.contains(t), sourceCounts, targetCounts);
+            if (sourceRepl != null && targetRepl != null) {
+                r.sourceReplication = sourceRepl.of(t);
+                r.targetReplication = targetRepl.of(t);
+            }
+            results.add(r);
         }
 
+        FixScript.Summary fixSummary = null;
         if (options.rowCompare) {
             long eligible = results.stream().filter(this::eligibleForRows).count();
             log.info("Comparing rows of " + eligible + " table(s) (count > " + options.rowCompareMinCount
                     + (options.onlyDiffering ? ", counts differ" : "") + ")...");
-            int n = 0;
-            for (TableResult r : results) {
-                if (!eligibleForRows(r)) {
-                    r.rowCompareSkipped = skipReason(r);
-                    continue;
+            try (FixScript script = openFixScript(sourceLabel, targetLabel)) {
+                int n = 0;
+                for (TableResult r : results) {
+                    if (!eligibleForRows(r)) {
+                        r.rowCompareSkipped = skipReason(r);
+                        continue;
+                    }
+                    log.info("  [" + (++n) + "/" + eligible + "] " + r.table.display());
+                    r.rows = compareRows(source, target, r, script);
                 }
-                log.info("  [" + (++n) + "/" + eligible + "] " + r.table.display());
-                r.rows = compareRows(source, target, r);
+                if (script != null) {
+                    script.setNotCovered(notCovered(results));
+                    fixSummary = closeScript(script);
+                }
+            } catch (IOException e) {
+                throw new CompareException("fix script " + options.fixSql + ": " + e.getMessage(), e);
             }
         } else {
             results.forEach(r -> r.rowCompareSkipped = "row compare disabled (--no-row-compare)");
         }
 
         Report report = new Report(sourceLabel, targetLabel, options, start, results);
+        report.fix = fixSummary;
         report.duration = Duration.between(start, Instant.now());
         return report;
+    }
+
+    /** The replication definitions of one server, or null (with a warning) when they cannot be read. */
+    private static Replications readReplications(Connection c, String side) {
+        try {
+            Replications r = Replications.read(c);
+            log.info("Replication on the " + side + ": " + r.tableCount() + " table(s) in a replication.");
+            return r;
+        } catch (SQLException e) {
+            log.warn("Cannot read the replication meta tables on the " + side + " (" + e.getMessage()
+                    + "); the report will not say which tables are replicated.");
+            return null;
+        }
+    }
+
+    private static List<TableRef> inReplication(List<TableRef> tables, Replications source, Replications target) {
+        List<TableRef> out = new ArrayList<>();
+        for (TableRef t : tables) {
+            if (source.contains(t) || target.contains(t)) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    private FixScript openFixScript(String sourceLabel, String targetLabel) throws IOException {
+        if (options.fixSql == null) {
+            return null;
+        }
+        log.info("Writing the fix script to " + options.fixSql + " (it holds row values).");
+        return new FixScript(options.fixSql, sourceLabel, targetLabel);
+    }
+
+    private static FixScript.Summary closeScript(FixScript script) throws IOException {
+        script.close();
+        FixScript.Summary summary = script.summary();
+        log.info("Fix script: " + summary.deletes() + " delete(s), " + summary.updates() + " update(s), "
+                + summary.inserts() + " insert(s)" + (summary.notGenerated() > 0 ? ", " + summary.notGenerated() + " not generated" : "") + ".");
+        return summary;
+    }
+
+    /** What the fix script leaves alone: tables on one server only, and tables whose rows could not be compared. */
+    private static List<String> notCovered(List<TableResult> results) {
+        List<String> out = new ArrayList<>();
+        for (TableResult r : results) {
+            if (r.status == TableResult.Status.MISSING_IN_TARGET) {
+                out.add(r.table.display() + " does not exist on the target (create it first)");
+            } else if (r.status == TableResult.Status.MISSING_IN_SOURCE) {
+                out.add(r.table.display() + " exists only on the target (nothing to copy from the source)");
+            } else if (r.failed()) {
+                out.add(r.table.display() + " could not be compared");
+            } else if (r.countsDiffer() && r.rows == null) {
+                out.add(r.table.display() + " has different counts but was not row compared (" + r.rowCompareSkipped + ")");
+            }
+        }
+        return out;
     }
 
     private List<TableRef> select(List<TableRef> tables) {
@@ -168,6 +256,9 @@ public final class DataCompare {
         if (r.sourceCount == null || r.targetCount == null) {
             return false; // missing on a side, or the count failed
         }
+        if (options.fixSql != null && !r.sourceCount.equals(r.targetCount)) {
+            return true; // a table with different counts is what the fix script is for, however small it is
+        }
         if (Math.max(r.sourceCount, r.targetCount) <= options.rowCompareMinCount) {
             return false;
         }
@@ -186,9 +277,10 @@ public final class DataCompare {
 
     // ---- row based compare ----------------------------------------------
 
-    private TableResult.Rows compareRows(Connection source, Connection target, TableResult r) {
+    private TableResult.Rows compareRows(Connection source, Connection target, TableResult r, FixScript script) {
         TableResult.Rows rows = new TableResult.Rows();
         long start = System.currentTimeMillis();
+        FixScript.TableScript fix = null;
         try {
             Plan plan = plan(source, target, r.table);
             rows.keyColumns = plan.columns.subList(0, plan.keyColumns);
@@ -197,15 +289,24 @@ public final class DataCompare {
             rows.skippedColumns = plan.skipped;
             rows.sourceOnlyColumns = plan.sourceOnly;
             rows.targetOnlyColumns = plan.targetOnly;
+            if (script != null) {
+                fix = script.table(r.table, plan.infos, plan.keyColumns, plan.keyIsPrimaryKey, plan.skipped, plan.targetOnly);
+            }
 
             String sql = Sql.rowQuery(r.table, plan.columns, plan.keyColumns);
             log.debug("    " + sql);
             MergeComparer.Result result;
+            FixScript.TableScript listener = fix;
             try (ResultSetRows s = new ResultSetRows(source, sql, plan.columns.size(), plan.keyColumns,
                     options.fetchSize, r.table.display() + " (source)");
                     ResultSetRows t = new ResultSetRows(target, sql, plan.columns.size(), plan.keyColumns,
                             options.fetchSize, r.table.display() + " (target)")) {
-                result = MergeComparer.compare(s, t, plan.keyColumns, options.maxDiffsPerTable);
+                result = MergeComparer.compare(s, t, plan.keyColumns, options.maxDiffsPerTable,
+                        listener == null ? null : listener::add);
+            }
+            if (fix != null) {
+                fix.commit();
+                fix = null;
             }
             rows.onlyInSource = result.onlyInSource;
             rows.onlyInTarget = result.onlyInTarget;
@@ -213,12 +314,16 @@ public final class DataCompare {
             rows.sourceRowsRead = result.sourceRowsRead;
             rows.targetRowsRead = result.targetRowsRead;
             rows.truncated = result.truncated;
+            rows.listLimited = result.listLimited;
             for (MergeComparer.RowDiff d : result.diffs) {
                 rows.diffs.add(view(d, plan));
             }
-        } catch (CompareException | SQLException e) {
+        } catch (CompareException | SQLException | IOException | UncheckedIOException e) {
             rows.error = e.getMessage();
         } finally {
+            if (fix != null) {
+                fix.discard(); // the table did not finish: no half-written statements
+            }
             rows.millis = System.currentTimeMillis() - start;
         }
         return rows;
@@ -228,6 +333,8 @@ public final class DataCompare {
     private static final class Plan {
         /** Key columns first, then the rest; both sides are selected in this order. */
         List<String> columns = new ArrayList<>();
+        /** The catalog entries of {@link #columns}, in the same order. */
+        List<Catalog.ColumnInfo> infos = new ArrayList<>();
         int keyColumns;
         boolean keyIsPrimaryKey;
         List<String> skipped = new ArrayList<>();
@@ -290,6 +397,13 @@ public final class DataCompare {
             // and only "in source only" / "in target only" can be told apart.
             plan.keyColumns = common.size();
             plan.columns.addAll(common);
+        }
+        Map<String, Catalog.ColumnInfo> byName = new HashMap<>();
+        for (Catalog.ColumnInfo c : sourceColumns) {
+            byName.put(c.name(), c);
+        }
+        for (String c : plan.columns) {
+            plan.infos.add(byName.get(c));
         }
         return plan;
     }

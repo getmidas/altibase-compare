@@ -34,6 +34,9 @@ final class AltibaseContainer extends GenericContainer<AltibaseContainer> {
         withEnv("DB_CHARSET", "UTF8");
         withEnv("NATIONAL_CHARSET", "UTF16");
         withEnv("MEM_MAX_DB_SIZE", "1G");
+        // Replication is off by default (port 0); with a port, CREATE REPLICATION works, so the tests can
+        // define replications to read back. They are never started: there is no peer.
+        withEnv("REPLICATION_PORT_NO", "30000");
         withExposedPorts(PORT);
         withCreateContainerCmdModifier(cmd -> cmd.withPlatform("linux/amd64"));
         waitingFor(Wait.forListeningPort());

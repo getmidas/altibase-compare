@@ -11,6 +11,7 @@ import com.f9n.altibase.compare.Main;
 import com.f9n.altibase.compare.data.Catalog;
 import com.f9n.altibase.compare.data.DataCompare;
 import com.f9n.altibase.compare.data.DataOptions;
+import com.f9n.altibase.compare.data.Replications;
 import com.f9n.altibase.compare.data.Report;
 import com.f9n.altibase.compare.data.TableResult;
 import com.google.gson.JsonObject;
@@ -43,6 +44,8 @@ import org.testcontainers.DockerClientFactory;
 class AltibaseIntegrationTest {
 
     private static final String SCHEMA = "CMP_IT"; // the underscore is a wildcard in metadata patterns
+    private static final String FIX_SCHEMA = "CMP_FIX"; // the fix script is applied to the target here, so no other test reads it
+    private static final String REPL_SCHEMA = "CMP_REPL";
 
     private AltibaseContainer sourceServer;
     private AltibaseContainer targetServer;
@@ -62,9 +65,13 @@ class AltibaseIntegrationTest {
 
         try (Connection s = sourceServer.connect(); Connection t = targetServer.connect()) {
             for (Connection c : List.of(s, t)) {
-                exec(c, "CREATE USER " + SCHEMA + " IDENTIFIED BY " + SCHEMA.toLowerCase());
+                for (String schema : List.of(SCHEMA, FIX_SCHEMA, REPL_SCHEMA)) {
+                    exec(c, "CREATE USER " + schema + " IDENTIFIED BY " + schema.toLowerCase());
+                }
             }
             seed(s, t);
+            seedFix(s, t);
+            seedReplication(s, t);
         }
     }
 
@@ -176,10 +183,100 @@ class AltibaseIntegrationTest {
         exec(t, "CREATE TABLE " + q("T_ONLY_TGT") + " (ID INTEGER PRIMARY KEY)");
     }
 
+    private static void insertText(Connection c, String sql, Object... params) throws SQLException {
+        try (java.sql.PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < params.length; i++) {
+                ps.setObject(i + 1, params[i]);
+            }
+            ps.executeUpdate();
+        }
+    }
+
+    /** Tables whose differences the fix script has to repair, covering every kind of statement and value. */
+    private static void seedFix(Connection s, Connection t) throws SQLException {
+        String f = FIX_SCHEMA + ".";
+
+        // primary key: source 1..5; target misses 3 and 5, has 2 changed and an extra 7
+        both(s, t, "CREATE TABLE " + f + "T_FIX_PK (ID INTEGER PRIMARY KEY, NAME VARCHAR(30), AMT NUMERIC(10,2))");
+        for (int i = 1; i <= 5; i++) {
+            exec(s, "INSERT INTO " + f + "T_FIX_PK VALUES (" + i + ", 'n" + i + "', " + i + ".50)");
+        }
+        exec(t, "INSERT INTO " + f + "T_FIX_PK VALUES (1, 'n1', 1.50)");
+        exec(t, "INSERT INTO " + f + "T_FIX_PK VALUES (2, 'n2', 99.99)");
+        exec(t, "INSERT INTO " + f + "T_FIX_PK VALUES (4, 'n4', 4.50)");
+        exec(t, "INSERT INTO " + f + "T_FIX_PK VALUES (7, 'n7', 7.50)");
+
+        // no primary key, with duplicates and NULLs: the target has too few copies of one row,
+        // too many of another, and a row the source does not have
+        both(s, t, "CREATE TABLE " + f + "T_FIX_NOPK (A INTEGER, B VARCHAR(10))");
+        for (String v : new String[] {"(1,'x')", "(1,'x')", "(1,'x')", "(2,NULL)", "(5,'d')"}) {
+            exec(s, "INSERT INTO " + f + "T_FIX_NOPK VALUES " + v);
+        }
+        for (String v : new String[] {"(1,'x')", "(3,'z')", "(5,'d')", "(5,'d')"}) {
+            exec(t, "INSERT INTO " + f + "T_FIX_NOPK VALUES " + v);
+        }
+
+        // one row of every type the script writes literals for: it must arrive unchanged
+        both(s, t, "CREATE TABLE " + f + "T_FIX_TYPES (ID INTEGER PRIMARY KEY, C_CHAR CHAR(5), C_VARCHAR VARCHAR(80),"
+                + " C_NCHAR NCHAR(3), C_NVARCHAR NVARCHAR(10), C_SMALL SMALLINT, C_BIG BIGINT, C_NUM NUMERIC(10,2),"
+                + " C_NUMBER NUMBER, C_FLOAT FLOAT, C_DOUBLE DOUBLE, C_REAL REAL, C_DATE DATE, C_BYTE BYTE(2), C_VARBYTE VARBYTE(4))");
+        insertText(s, "INSERT INTO " + f + "T_FIX_TYPES VALUES (1, ?, ?, ?, ?, 32767, 9223372036854775807, 1234567.89,"
+                + " 12345.678901, 3.14159, 2.5E-3, 1.25, TO_DATE('2026-12-08 22:22:14 123456','YYYY-MM-DD HH24:MI:SS SSSSSS'),"
+                + " BYTE'0AFF', VARBYTE'0AFF11')",
+                "ab", "it's a \"test\"\nline 2\r\nline 3; -- /* x */ ; DROP TABLE T", "\ud55c\uae00", "\u00fcn\u00ef");
+        exec(s, "INSERT INTO " + f + "T_FIX_TYPES VALUES (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+        for (Connection c : List.of(s, t)) {
+            exec(c, "INSERT INTO " + f + "T_FIX_TYPES (ID, C_VARCHAR, C_DATE) VALUES (3, 'same', TO_DATE('2026-01-01','YYYY-MM-DD'))");
+        }
+        exec(t, "UPDATE " + f + "T_FIX_TYPES SET C_VARCHAR = 'stale', C_DATE = TO_DATE('2020-02-02','YYYY-MM-DD') WHERE ID = 3");
+
+        // a bit type: the driver hands back an object the script cannot write as a literal, so the
+        // row is reported as not generated rather than written wrongly
+        both(s, t, "CREATE TABLE " + f + "T_FIX_EXOTIC (ID INTEGER PRIMARY KEY, C_BIT BIT(4), C_VBIT VARBIT(8))");
+        exec(s, "INSERT INTO " + f + "T_FIX_EXOTIC VALUES (1, BIT'0101', VARBIT'01011')");
+        exec(s, "INSERT INTO " + f + "T_FIX_EXOTIC VALUES (2, NULL, NULL)");
+
+        // a LOB column the tool does not copy: the extra target row is deleted, the missing source row cannot be inserted
+        both(s, t, "CREATE TABLE " + f + "T_FIX_LOB (ID INTEGER PRIMARY KEY, NOTE CLOB, TAG VARCHAR(10))");
+        for (Connection c : List.of(s, t)) {
+            exec(c, "INSERT INTO " + f + "T_FIX_LOB VALUES (1, 'text', 'one')");
+        }
+        exec(s, "INSERT INTO " + f + "T_FIX_LOB VALUES (2, 'text', 'two')");
+        exec(t, "INSERT INTO " + f + "T_FIX_LOB VALUES (3, 'text', 'three')");
+    }
+
+    /**
+     * Replications are defined, never started (there is no peer): enough for the meta tables to say
+     * which table is in which replication. Altibase only accepts tables that have a primary key.
+     */
+    private static void seedReplication(Connection s, Connection t) throws SQLException {
+        String r = REPL_SCHEMA + ".";
+        both(s, t, "CREATE TABLE " + r + "T_REPL (ID INTEGER PRIMARY KEY)");
+        both(s, t, "CREATE TABLE " + r + "T_REPL_SOURCE_ONLY (ID INTEGER PRIMARY KEY)");
+        both(s, t, "CREATE TABLE " + r + "T_PLAIN (ID INTEGER PRIMARY KEY)");
+        both(s, t, "CREATE TABLE " + r + "T_PLAIN_NOPK (A INTEGER)");
+        for (String table : new String[] {"T_REPL", "T_REPL_SOURCE_ONLY", "T_PLAIN"}) {
+            exec(s, "INSERT INTO " + r + table + " VALUES (1)");
+            exec(s, "INSERT INTO " + r + table + " VALUES (2)");
+            exec(t, "INSERT INTO " + r + table + " VALUES (1)");
+        }
+        exec(s, "INSERT INTO " + r + "T_PLAIN_NOPK VALUES (1)");
+        exec(s, "INSERT INTO " + r + "T_PLAIN_NOPK VALUES (2)");
+        exec(t, "INSERT INTO " + r + "T_PLAIN_NOPK VALUES (1)");
+
+        exec(s, "CREATE REPLICATION R_SRC_TO_TGT WITH '127.0.0.1', 30000 FROM " + r + "T_REPL TO " + r + "T_REPL");
+        exec(s, "ALTER REPLICATION R_SRC_TO_TGT ADD TABLE FROM " + r + "T_REPL_SOURCE_ONLY TO " + r + "T_REPL_SOURCE_ONLY");
+        exec(t, "CREATE REPLICATION R_TGT_TO_SRC WITH '127.0.0.1', 30000 FROM " + r + "T_REPL TO " + r + "T_REPL");
+    }
+
     // ---- the data compare itself ------------------------------------------
 
     private Report compare(DataOptions options) throws Exception {
-        options.schemas = List.of(SCHEMA);
+        return compare(SCHEMA, options);
+    }
+
+    private Report compare(String schema, DataOptions options) throws Exception {
+        options.schemas = List.of(schema);
         try (Connection s = sourceServer.connect(); Connection t = targetServer.connect()) {
             return new DataCompare(Catalog.altibase(), options).run(s, t, "source", "target");
         }
@@ -346,5 +443,115 @@ class AltibaseIntegrationTest {
         assertEquals(2, run.exit());
         assertTrue(run.out().contains("T_ONLY_SRC"), run.out());
         assertTrue(run.out().contains("T_ONLY_TGT"), run.out());
+    }
+
+    // ---- replication ------------------------------------------------------
+
+    @Test
+    void reportsWhichTablesAreInAReplication() throws Exception {
+        Report r = compare(REPL_SCHEMA, new DataOptions());
+        assertTrue(r.replicationKnown());
+
+        TableResult repl = table(r, "T_REPL");
+        assertEquals(List.of("R_SRC_TO_TGT"), repl.sourceReplication.stream().map(Replications.Item::replication).toList());
+        assertEquals(List.of("R_TGT_TO_SRC"), repl.targetReplication.stream().map(Replications.Item::replication).toList());
+        assertFalse(repl.sourceReplication.get(0).started(), "defined but never started");
+        assertTrue(repl.replicated());
+
+        TableResult oneSide = table(r, "T_REPL_SOURCE_ONLY");
+        assertEquals(1, oneSide.sourceReplication.size());
+        assertTrue(oneSide.targetReplication.isEmpty());
+
+        assertFalse(table(r, "T_PLAIN").replicated());
+        assertFalse(table(r, "T_PLAIN_NOPK").replicated());
+
+        // all four tables differ: two are in a replication, two are not
+        assertEquals(4, r.totalDifferences());
+        assertEquals(2, r.differingInReplication());
+        assertEquals(2, r.differingOutsideReplication());
+    }
+
+    @Test
+    void replicatedOnlyLeavesOutTheRest() throws Exception {
+        DataOptions o = new DataOptions();
+        o.replicatedOnly = true;
+        Report r = compare(REPL_SCHEMA, o);
+        assertEquals(List.of("T_REPL", "T_REPL_SOURCE_ONLY"), r.tables.stream().map(t -> t.table.name()).toList());
+        assertEquals(0, r.differingOutsideReplication());
+    }
+
+    @Test
+    void replicationShowsOnTheCommandLine() {
+        Run text = main(servers("data", "--schemas", REPL_SCHEMA));
+        assertEquals(2, text.exit());
+        assertTrue(text.out().contains("[replication: source=R_SRC_TO_TGT (stopped), target=R_TGT_TO_SRC (stopped)]"), text.out());
+        assertTrue(text.out().contains("[not in a replication]"), text.out());
+        assertTrue(text.out().contains("Replication: 2 differing table(s) are in a replication, 2 are not"), text.out());
+        assertTrue(text.out().trim().endsWith("Total differences: 4"), text.out());
+
+        Run json = main(servers("data", "--schemas", REPL_SCHEMA, "--format", "json", "--replicated-only"));
+        JsonObject summary = JsonParser.parseString(json.out()).getAsJsonObject().getAsJsonObject("summary");
+        assertEquals(2, summary.get("total").getAsInt());
+        assertEquals(2, summary.get("differingInReplication").getAsInt());
+    }
+
+    // ---- the fix script ----------------------------------------------------
+
+    private static List<String> statementsOf(java.nio.file.Path script) throws java.io.IOException {
+        return java.nio.file.Files.readAllLines(script, StandardCharsets.UTF_8).stream()
+                .filter(l -> !l.isBlank() && !l.startsWith("--")).toList();
+    }
+
+    @Test
+    void fixScriptMakesTheTargetEqualTheSource(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        java.nio.file.Path script = dir.resolve("fix.sql");
+
+        Run run = main(servers("data", "--schemas", FIX_SCHEMA, "--fix-sql", script.toString(), "--format", "json"));
+        assertEquals(2, run.exit(), run.out());
+        JsonObject fix = JsonParser.parseString(run.out()).getAsJsonObject().getAsJsonObject("fixScript");
+        assertEquals(script.toString(), fix.get("path").getAsString());
+        // two rows cannot be written: T_FIX_LOB's (it has a CLOB) and T_FIX_EXOTIC's (a BIT value)
+        assertEquals(2, fix.get("notGenerated").getAsInt(), run.out());
+        String text = java.nio.file.Files.readString(script, StandardCharsets.UTF_8);
+        assertTrue(text.contains("NOT inserted: the table has columns this tool does not copy (NOTE)"), text);
+        assertTrue(text.contains("only in source: a AltibaseBitSet value (column type BIT)"), text);
+        assertFalse(run.out().contains("DROP TABLE"), "no row value in the report");
+
+        List<String> statements = statementsOf(script);
+        assertTrue(statements.stream().anyMatch(s -> s.startsWith("DELETE FROM \"CMP_FIX\".\"T_FIX_NOPK\"") && s.contains("ROWNUM <= 1")), statements.toString());
+
+        // run the script on the target, as an operator would
+        try (Connection t = targetServer.connect()) {
+            for (String statement : statements) {
+                exec(t, statement.endsWith(";") ? statement.substring(0, statement.length() - 1) : statement);
+            }
+        }
+
+        // compared again: nothing differs, except the two rows the script could not write
+        Report after = compare(FIX_SCHEMA, new DataOptions());
+        for (TableResult t : after.tables) {
+            assertFalse(t.failed(), t.table.display() + ": " + t.error + " / " + (t.rows == null ? null : t.rows.error));
+            if (t.table.name().equals("T_FIX_LOB") || t.table.name().equals("T_FIX_EXOTIC")) {
+                assertEquals(1, t.rows.onlyInSource, t.table.display() + ": the row is left for a person");
+                assertEquals(0, t.rows.onlyInTarget);
+            } else {
+                assertEquals(0, t.rows == null ? 0 : t.rows.total(), t.table.display() + " still differs");
+                assertFalse(t.countsDiffer(), t.table.display());
+            }
+        }
+
+        // a second run produces no repair for the tables that are now equal
+        Run again = main(servers("data", "--schemas", FIX_SCHEMA, "--tables", "T_FIX_PK,T_FIX_NOPK,T_FIX_TYPES",
+                "--fix-sql", dir.resolve("again.sql").toString()));
+        assertEquals(0, again.exit(), again.out());
+        assertEquals(List.of("ALTER SESSION SET REPLICATION = NONE;", "ALTER SESSION SET REPLICATION = DEFAULT;"),
+                statementsOf(dir.resolve("again.sql")));
+    }
+
+    @Test
+    void fixScriptNeedsTheRowCompare(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        Run run = main(servers("data", "--schemas", FIX_SCHEMA, "--no-row-compare", "--fix-sql", dir.resolve("x.sql").toString()));
+        assertEquals(1, run.exit());
+        assertFalse(java.nio.file.Files.exists(dir.resolve("x.sql")));
     }
 }

@@ -90,4 +90,24 @@ class MergeComparerTest {
         var t2 = rows(row(1, "a"), row(2, "z"));
         assertEquals(1, compare(s, t2, 1, 0).changed);
     }
+
+    @Test
+    void aListenerSeesEveryDifferenceAndTheScanIgnoresTheLimit() {
+        var s = rows(row(1), row(2), row(3), row(4), row(5));
+        var seen = new java.util.ArrayList<MergeComparer.RowDiff>();
+        var r = MergeComparer.compare(s.iterator(), rows().iterator(), 1, 2, seen::add);
+        assertEquals(5, r.total());
+        assertEquals(5, seen.size());
+        assertEquals(2, r.diffs.size()); // only the first two are kept for the report
+        assertTrue(r.listLimited);
+        assertFalse(r.truncated);
+    }
+
+    @Test
+    void listenerWithNoLimitKeepsEverything() {
+        var s = rows(row(1), row(2), row(3));
+        var r = MergeComparer.compare(s.iterator(), rows().iterator(), 1, 0, d -> {});
+        assertEquals(3, r.diffs.size());
+        assertFalse(r.listLimited);
+    }
 }

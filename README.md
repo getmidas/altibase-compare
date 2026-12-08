@@ -224,11 +224,42 @@ java -jar build/libs/altibase-compare.jar data \
 | `--no-row-compare` | | count(1) comparison only |
 | `--row-compare-min-count N` | `1` | row compare tables with more than N rows (`0` also compares single-row tables) |
 | `--only-differing` | | row compare only the tables whose counts differ |
-| `--max-diffs-per-table N` | `100` | stop a table after N differences (`0` = no limit); the report says when it stopped early |
+| `--max-diffs-per-table N` | `100` | stop a table after N differences (`0` = no limit); the report says when it stopped early. With `--fix-sql` the scan is never cut short and N only limits what the report lists |
+| `--replicated-only` | | compare only the tables that are in an Altibase replication (on either server) |
+| `--fix-sql FILE` | | also write the SQL that makes the target equal the source, see below |
 | `--fetch-size N` | `5000` | JDBC fetch size |
 | `--show-values` | | include column values in the report |
 
 Rows may hold customer data, so by default the report shows the **primary key** of a differing row and the **names** of the changed columns, not the values. Tables without a primary key are identified by a short digest (`row#<hex>`). `--show-values` turns values on; treat such a report accordingly.
+
+### Replication
+
+For every differing table the report says which replication it is in on each server (`source=R1, target=R2`), marks a replication that is not started `(stopped)` and one that covers only a partition or a row condition `(partial)`, and says `[not in a replication]` when it is in none. The summary counts the two groups, so the tables worth investigating stand out. Altibase only replicates tables that have a primary key, so a difference in a table without one, or in a table that is in no replication, is not a replication problem. The information comes from `SYSTEM_.SYS_REPL_ITEMS_` and `SYSTEM_.SYS_REPLICATIONS_` (a `SELECT`); if they cannot be read, the report leaves replication out and `--replicated-only` fails.
+
+### Fix script
+
+`--fix-sql fix.sql` writes the SQL that makes the **target** equal the **source** for every row the row compare found different:
+
+- a row only in the target is `DELETE`d (in a table without a primary key, `... AND ROWNUM <= 1`, so one copy per extra row),
+- a changed row is `UPDATE`d to the source values (only the columns that differ),
+- a row only in the source is `INSERT`ed.
+
+Per table the order is deletes, updates, inserts, then `COMMIT`. To repair the other direction, swap source and target.
+
+```bash
+java -jar altibase-compare.jar data ... --tables GTPDB.ORDERS --fix-sql fix-orders.sql
+# review fix-orders.sql, then, on the target:
+isql -s <target> -u sys -p ... -f fix-orders.sql
+```
+
+- The tool only **writes** the script; the compare connections are read-only and nothing is ever run for you.
+- The script holds **row values**, which may be customer data. The file is created readable by its owner only; handle it like the data it contains. The report itself still shows no values.
+- It starts with `ALTER SESSION SET REPLICATION = NONE;`, so the repair is not replicated on to the peer. Delete that line if the changes should replicate.
+- With `--fix-sql` every table is scanned to the end, so the script is complete; `--max-diffs-per-table` then only limits what the report lists. Tables whose counts differ are always row compared, however small.
+- What it cannot write is named in the script (and counted as "not generated") instead of being guessed: rows only in the source of a table with LOB or spatial columns (the columns are not copied), and values of types without a safe literal (`BIT`, `VARBIT`, `NIBBLE`, `NaN`/infinity). Deletes and updates of such tables are still written.
+- Tables that exist on one server only are listed as "Not covered": the script changes rows, not tables.
+- Floating point columns (`REAL`, `DOUBLE`) in a table without a primary key are matched exactly in the `DELETE`s; the script warns about it. Check that each delete removes one row.
+- Use a UTF-8 client so non-ASCII text arrives unchanged. Strings with line breaks are written with `CHR(10)`/`CHR(13)` so every statement stays on one line.
 
 Good to know:
 

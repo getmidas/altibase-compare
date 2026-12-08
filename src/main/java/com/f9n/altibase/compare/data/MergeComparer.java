@@ -3,6 +3,7 @@ package com.f9n.altibase.compare.data;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Compares two row streams that are both sorted by their first {@code keyColumns}
@@ -28,6 +29,8 @@ public final class MergeComparer {
         public long targetRowsRead;
         /** The scan stopped at the difference limit; there may be more. */
         public boolean truncated;
+        /** The scan went on (a listener saw every difference) but {@link #diffs} holds only the first ones. */
+        public boolean listLimited;
         public final List<RowDiff> diffs = new ArrayList<>();
 
         public long total() {
@@ -41,6 +44,17 @@ public final class MergeComparer {
      * @param maxDiffs stop at the first difference beyond this many (0 = no limit)
      */
     public static Result compare(Iterator<Object[]> source, Iterator<Object[]> target, int keyColumns, int maxDiffs) {
+        return compare(source, target, keyColumns, maxDiffs, null);
+    }
+
+    /**
+     * @param maxDiffs without a listener: stop at the first difference beyond this many (0 = no limit).
+     *     With a listener the scan always runs to the end, because the listener needs every
+     *     difference; the limit then only caps how many are kept in {@link Result#diffs}.
+     * @param listener called for every difference, in key order, or null
+     */
+    public static Result compare(Iterator<Object[]> source, Iterator<Object[]> target, int keyColumns, int maxDiffs,
+            Consumer<RowDiff> listener) {
         Result r = new Result();
         Object[] a = advance(source, r, true);
         Object[] b = advance(target, r, false);
@@ -54,18 +68,18 @@ public final class MergeComparer {
                 c = compareKeys(a, b, keyColumns);
             }
             if (c < 0) {
-                if (!record(r, maxDiffs, new RowDiff(Kind.ONLY_IN_SOURCE, a, null))) {
+                if (!record(r, maxDiffs, listener, new RowDiff(Kind.ONLY_IN_SOURCE, a, null))) {
                     return r;
                 }
                 a = advance(source, r, true);
             } else if (c > 0) {
-                if (!record(r, maxDiffs, new RowDiff(Kind.ONLY_IN_TARGET, null, b))) {
+                if (!record(r, maxDiffs, listener, new RowDiff(Kind.ONLY_IN_TARGET, null, b))) {
                     return r;
                 }
                 b = advance(target, r, false);
             } else {
                 if (!rowsEqual(a, b)) {
-                    if (!record(r, maxDiffs, new RowDiff(Kind.CHANGED, a, b))) {
+                    if (!record(r, maxDiffs, listener, new RowDiff(Kind.CHANGED, a, b))) {
                         return r;
                     }
                 }
@@ -108,8 +122,8 @@ public final class MergeComparer {
     }
 
     /** @return false when the limit is exceeded and the scan must stop */
-    private static boolean record(Result r, int maxDiffs, RowDiff d) {
-        if (maxDiffs > 0 && r.total() >= maxDiffs) {
+    private static boolean record(Result r, int maxDiffs, Consumer<RowDiff> listener, RowDiff d) {
+        if (listener == null && maxDiffs > 0 && r.total() >= maxDiffs) {
             r.truncated = true;
             return false;
         }
@@ -118,7 +132,14 @@ public final class MergeComparer {
             case ONLY_IN_TARGET -> r.onlyInTarget++;
             case CHANGED -> r.changed++;
         }
-        r.diffs.add(d);
+        if (listener != null) {
+            listener.accept(d);
+        }
+        if (maxDiffs == 0 || r.diffs.size() < maxDiffs) {
+            r.diffs.add(d);
+        } else {
+            r.listLimited = true;
+        }
         return true;
     }
 }

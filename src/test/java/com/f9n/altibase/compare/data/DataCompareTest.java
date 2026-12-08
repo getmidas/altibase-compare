@@ -202,6 +202,112 @@ class DataCompareTest {
     }
 
     @Test
+    void fixScriptHoldsTheStatementsThatMakeTheTargetEqualTheSource(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        java.nio.file.Path file = dir.resolve("fix.sql");
+        DataOptions o = new DataOptions();
+        o.fixSql = file;
+        Report r = run(o);
+
+        assertNotNull(r.fix);
+        assertEquals(file, r.fix.path());
+        // T_COUNT: insert ID 2; T_ROWS: update ID 2; T_NOPK: delete (3,'Q'), insert (3,'z')
+        assertEquals(1, r.fix.deletes());
+        assertEquals(1, r.fix.updates());
+        assertEquals(2, r.fix.inserts());
+        List<String> sql = java.nio.file.Files.readAllLines(file).stream()
+                .filter(l -> !l.isBlank() && !l.startsWith("--")).toList();
+        assertTrue(sql.contains("INSERT INTO \"APP\".\"T_COUNT\" (\"ID\", \"NAME\") VALUES (2, 'b');"), sql.toString());
+        assertTrue(sql.contains("UPDATE \"APP\".\"T_ROWS\" SET \"AMOUNT\" = 2.00 WHERE \"ID\" = 2;"), sql.toString());
+        assertTrue(sql.contains("DELETE FROM \"APP\".\"T_NOPK\" WHERE \"A\" = 3 AND \"B\" = 'Q' AND ROWNUM <= 1;"), sql.toString());
+        assertTrue(sql.contains("INSERT INTO \"APP\".\"T_NOPK\" (\"A\", \"B\") VALUES (3, 'z');"), sql.toString());
+
+        // the tables that exist on one side only are named as not covered
+        String text = java.nio.file.Files.readString(file);
+        assertTrue(text.contains("-- Not covered: APP.T_ONLY_SRC does not exist on the target"), text);
+        assertTrue(text.contains("-- Not covered: APP.T_ONLY_TGT exists only on the target"), text);
+
+        // the report names the script but carries no values
+        assertTrue(ReportWriter.text(r).contains("Fix script: " + file), ReportWriter.text(r));
+    }
+
+    @Test
+    void fixScriptNeverCutsTheScanShortButTheReportListsOnlyTheLimit(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        both("CREATE TABLE APP.T_BIG (ID INT PRIMARY KEY)");
+        exec(source, "INSERT INTO APP.T_BIG SELECT X FROM SYSTEM_RANGE(1, 50)");
+        DataOptions o = new DataOptions();
+        o.maxDiffsPerTable = 5;
+        o.fixSql = dir.resolve("fix.sql");
+        TableResult t = table(run(o), "T_BIG");
+        assertEquals(50, t.rows.onlyInSource);
+        assertEquals(5, t.rows.diffs.size());
+        assertTrue(t.rows.listLimited);
+        assertFalse(t.rows.truncated);
+        assertEquals(50, java.nio.file.Files.readAllLines(o.fixSql).stream().filter(l -> l.startsWith("INSERT INTO \"APP\".\"T_BIG\"")).count());
+    }
+
+    @Test
+    void fixScriptAlsoCoversASmallTableWhoseCountsDiffer(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        both("CREATE TABLE APP.T_TINY (ID INT PRIMARY KEY)");
+        exec(source, "INSERT INTO APP.T_TINY VALUES (1)");
+        DataOptions o = new DataOptions();
+        assertNull(table(run(o), "T_TINY").rows); // 1 row vs 0: count(1) > 1 is not met, so no row compare
+        o = new DataOptions();
+        o.fixSql = dir.resolve("fix.sql");
+        assertEquals(1, table(run(o), "T_TINY").rows.onlyInSource);
+    }
+
+    @Test
+    void withoutReplicationMetaTablesTheReportJustLeavesReplicationOut() throws Exception {
+        // H2 has no SYSTEM_ meta tables: the compare still works
+        Report r = run(new DataOptions());
+        assertFalse(r.replicationKnown());
+        assertFalse(ReportWriter.text(r).contains("Replication:"));
+        assertFalse(ReportWriter.text(r).contains("[not in a replication]"));
+    }
+
+    @Test
+    void replicatedOnlyNeedsTheReplicationMetaTables() {
+        DataOptions o = new DataOptions();
+        o.replicatedOnly = true;
+        SQLException e = org.junit.jupiter.api.Assertions.assertThrows(SQLException.class, () -> run(o));
+        assertTrue(e.getMessage().contains("--replicated-only"), e.getMessage());
+    }
+
+    @Test
+    void replicationIsShownInEveryFormat() throws Exception {
+        Report r = run(new DataOptions());
+        TableResult count = table(r, "T_COUNT");
+        count.sourceReplication = List.of(new Replications.Item("R_SRC_TO_TGT", true, false));
+        count.targetReplication = List.of(new Replications.Item("R_TGT_TO_SRC", false, true));
+        for (TableResult t : r.tables) {
+            if (t != count) {
+                t.sourceReplication = List.of();
+                t.targetReplication = List.of();
+            }
+        }
+        assertTrue(r.replicationKnown());
+        assertEquals(1, r.differingInReplication());
+        assertEquals(4, r.differingOutsideReplication());
+
+        String text = ReportWriter.text(r);
+        assertTrue(text.contains("[replication: source=R_SRC_TO_TGT, target=R_TGT_TO_SRC (stopped) (partial)]"), text);
+        assertTrue(text.contains("[not in a replication]"), text);
+        assertTrue(text.contains("Replication: 1 differing table(s) are in a replication, 4 are not"), text);
+        assertTrue(text.indexOf("Replication: 1 differing") < text.indexOf("Total differences: 5"), "the total stays last");
+
+        r.options.format = DataOptions.Format.MARKDOWN;
+        String md = ReportWriter.render(r);
+        assertTrue(md.contains("| Replication |"), md);
+        assertTrue(md.contains("source: R_SRC_TO_TGT; target: R_TGT_TO_SRC (stopped) (partial)"), md);
+
+        r.options.format = DataOptions.Format.JSON;
+        String json = ReportWriter.render(r);
+        assertTrue(json.contains("\"differingInReplication\": 1"), json);
+        assertTrue(json.contains("\"name\": \"R_TGT_TO_SRC\""), json);
+        assertBalanced(json);
+    }
+
+    @Test
     void totalsAndReportFormats() throws Exception {
         Report r = run(new DataOptions());
         // T_COUNT, T_ROWS, T_NOPK, T_ONLY_SRC, T_ONLY_TGT

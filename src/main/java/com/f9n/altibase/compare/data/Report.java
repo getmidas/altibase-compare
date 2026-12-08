@@ -13,6 +13,8 @@ public final class Report {
     public final Instant startedAt;
     public Duration duration = Duration.ZERO;
     public final List<TableResult> tables;
+    /** What the fix script holds; null when none was asked for. */
+    public FixScript.Summary fix;
 
     public Report(String sourceLabel, String targetLabel, DataOptions options, Instant startedAt, List<TableResult> tables) {
         this.sourceLabel = sourceLabel;
@@ -45,6 +47,21 @@ public final class Report {
 
     public long rowDifferingTables() {
         return tables.stream().filter(TableResult::rowsDiffer).count();
+    }
+
+    /** Whether the replication meta tables could be read on both servers. */
+    public boolean replicationKnown() {
+        return !tables.isEmpty() && tables.stream().allMatch(TableResult::replicationKnown);
+    }
+
+    /** Differing tables that are in a replication on either server: the ones to investigate. */
+    public long differingInReplication() {
+        return tables.stream().filter(t -> t.differs() && t.replicated()).count();
+    }
+
+    /** Differing tables that are in no replication: not a replication problem. */
+    public long differingOutsideReplication() {
+        return tables.stream().filter(t -> t.differs() && !t.replicated()).count();
     }
 
     public long failedTables() {

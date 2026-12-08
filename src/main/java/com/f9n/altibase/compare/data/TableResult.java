@@ -35,6 +35,8 @@ public final class TableResult {
         public long sourceRowsRead;
         public long targetRowsRead;
         public boolean truncated;
+        /** The whole table was compared, but only the first differences are listed. */
+        public boolean listLimited;
         public List<RowDiffView> diffs = new ArrayList<>();
         public long millis;
         public String error;
@@ -52,9 +54,23 @@ public final class TableResult {
     /** null when no row compare ran; see {@link #rowCompareSkipped}. */
     public Rows rows;
     public String rowCompareSkipped;
+    /** The replications the table is in on each server; null when the meta tables could not be read. */
+    public List<Replications.Item> sourceReplication;
+    public List<Replications.Item> targetReplication;
 
     public TableResult(TableRef table) {
         this.table = table;
+    }
+
+    /** Whether the replication information is known for both servers. */
+    public boolean replicationKnown() {
+        return sourceReplication != null && targetReplication != null;
+    }
+
+    /** In a replication on either server. */
+    public boolean replicated() {
+        return (sourceReplication != null && !sourceReplication.isEmpty())
+                || (targetReplication != null && !targetReplication.isEmpty());
     }
 
     public boolean countsDiffer() {

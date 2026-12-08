@@ -40,6 +40,13 @@ public final class DataOptions {
     public int fetchSize = 5000;
     /** Print column values in the report; by default only keys and column names, since rows may hold customer data. */
     public boolean showValues;
+    /** Compare only tables that are in a replication (on either side). */
+    public boolean replicatedOnly;
+    /**
+     * Where to write the SQL that makes the target equal the source; null for none. The script holds
+     * row values, and the scan of a table then always runs to the end.
+     */
+    public java.nio.file.Path fixSql;
 
     boolean schemaSelected(String schema) {
         if (schema.equalsIgnoreCase("SYSTEM_")) {

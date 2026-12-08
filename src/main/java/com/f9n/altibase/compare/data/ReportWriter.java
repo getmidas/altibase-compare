@@ -45,7 +45,7 @@ public final class ReportWriter {
         List<TableResult> counts = r.tables.stream().filter(TableResult::countsDiffer).toList();
         sb.append("\ncount(1) differences (").append(counts.size()).append("):\n");
         for (TableResult t : counts) {
-            sb.append("  ").append(t.table.display()).append("  ").append(countLine(t)).append('\n');
+            sb.append("  ").append(t.table.display()).append("  ").append(countLine(t)).append(replicationTag(t)).append('\n');
         }
 
         List<TableResult> rowDiffs = r.tables.stream().filter(t -> t.rows != null && t.rows.error == null && t.rows.total() > 0).toList();
@@ -53,11 +53,13 @@ public final class ReportWriter {
         for (TableResult t : rowDiffs) {
             TableResult.Rows rows = t.rows;
             sb.append("  ").append(t.table.display()).append("  key=(").append(String.join(", ", rows.keyColumns)).append(")")
-                    .append(rows.keyIsPrimaryKey ? " [primary key]" : " [whole row, no primary key]").append('\n');
+                    .append(rows.keyIsPrimaryKey ? " [primary key]" : " [whole row, no primary key]")
+                    .append(replicationTag(t)).append('\n');
             sb.append("    only in source: ").append(rows.onlyInSource)
                     .append(", only in target: ").append(rows.onlyInTarget)
                     .append(", changed: ").append(rows.changed)
-                    .append(rows.truncated ? "  (stopped at the limit; there may be more)" : "").append('\n');
+                    .append(rows.truncated ? "  (stopped at the limit; there may be more)" : "")
+                    .append(rows.listLimited ? "  (the first " + rows.diffs.size() + " are listed below)" : "").append('\n');
             sb.append(notes(rows, "    "));
             for (TableResult.RowDiffView d : rows.diffs) {
                 sb.append("    ").append(String.format("%-15s", d.kind())).append(' ').append(d.key()).append('\n');
@@ -77,8 +79,34 @@ public final class ReportWriter {
             sb.append("  ").append(t.table.display()).append("  ").append(errorText(t)).append('\n');
         }
 
+        if (r.replicationKnown()) {
+            sb.append("\nReplication: ").append(r.differingInReplication()).append(" differing table(s) are in a replication, ")
+                    .append(r.differingOutsideReplication()).append(" are not (Altibase replicates only tables with a primary key).\n");
+        }
+        if (r.fix != null) {
+            sb.append("\nFix script: ").append(fixLine(r.fix)).append('\n');
+        }
+
         sb.append("\nTotal differences: ").append(r.totalDifferences()).append('\n');
         return sb.toString();
+    }
+
+    /** {@code [replication: source=R1, target=R1]}, {@code [not in a replication]}, or nothing when unknown. */
+    private static String replicationTag(TableResult t) {
+        if (!t.replicationKnown()) {
+            return "";
+        }
+        if (!t.replicated()) {
+            return "  [not in a replication]";
+        }
+        return "  [replication: source=" + Replications.describe(t.sourceReplication)
+                + ", target=" + Replications.describe(t.targetReplication) + "]";
+    }
+
+    private static String fixLine(FixScript.Summary f) {
+        return f.path() + " (" + f.deletes() + " delete, " + f.updates() + " update, " + f.inserts() + " insert in "
+                + f.tables() + " table(s)" + (f.notGenerated() > 0 ? "; " + f.notGenerated() + " difference(s) not generated" : "")
+                + "; it holds row values)";
     }
 
     private static String notes(TableResult.Rows rows, String indent) {
@@ -135,11 +163,20 @@ public final class ReportWriter {
         sb.append("| Started | ").append(TIME.format(r.startedAt.atOffset(ZoneOffset.UTC))).append(", took ")
                 .append(r.duration.toSeconds()).append("s |\n\n");
         sb.append("**").append(r.totalDifferences()).append(" differences:**\n\n");
+        if (r.replicationKnown()) {
+            sb.append(r.differingInReplication()).append(" differing table(s) are in a replication, ")
+                    .append(r.differingOutsideReplication()).append(" are not (Altibase replicates only tables with a primary key).\n\n");
+        }
+        if (r.fix != null) {
+            sb.append("Fix script: ").append(cell(fixLine(r.fix))).append("\n\n");
+        }
 
         List<TableResult> counts = r.tables.stream().filter(TableResult::countsDiffer).toList();
         sb.append("## count(1) differences (").append(counts.size()).append(")\n\n");
         if (!counts.isEmpty()) {
-            sb.append("| Table | Source | Target | Difference |\n|---|---:|---:|---|\n");
+            boolean repl = r.replicationKnown();
+            sb.append("| Table | Source | Target | Difference |").append(repl ? " Replication |" : "").append("\n|---|---:|---:|---|")
+                    .append(repl ? "---|" : "").append('\n');
             for (TableResult t : counts) {
                 sb.append("| ").append(cell(t.table.display())).append(" | ")
                         .append(t.sourceCount == null ? "-" : t.sourceCount).append(" | ")
@@ -148,7 +185,7 @@ public final class ReportWriter {
                             case MISSING_IN_TARGET -> "missing in target";
                             case MISSING_IN_SOURCE -> "missing in source";
                             default -> signed(t.targetCount - t.sourceCount);
-                        }).append(" |\n");
+                        }).append(" |").append(repl ? " " + cell(replicationText(t)) + " |" : "").append('\n');
             }
             sb.append('\n');
         }
@@ -160,9 +197,13 @@ public final class ReportWriter {
             sb.append("### ").append(t.table.display()).append("\n\n");
             sb.append("Key: ").append(String.join(", ", rows.keyColumns))
                     .append(rows.keyIsPrimaryKey ? " (primary key)" : " (whole row, no primary key)").append("\n\n");
+            if (t.replicationKnown()) {
+                sb.append("Replication: ").append(replicationText(t)).append("\n\n");
+            }
             sb.append("Only in source: ").append(rows.onlyInSource).append(", only in target: ").append(rows.onlyInTarget)
                     .append(", changed: ").append(rows.changed)
-                    .append(rows.truncated ? " (stopped at the limit; there may be more)" : "").append("\n\n");
+                    .append(rows.truncated ? " (stopped at the limit; there may be more)" : "")
+                    .append(rows.listLimited ? " (the first " + rows.diffs.size() + " are listed below)" : "").append("\n\n");
             sb.append(notes(rows, "- ")).append(notes(rows, "").isEmpty() ? "" : "\n");
             sb.append("| Difference | Key | Columns |\n|---|---|---|\n");
             for (TableResult.RowDiffView d : rows.diffs) {
@@ -180,6 +221,12 @@ public final class ReportWriter {
             sb.append("- ").append(t.table.display()).append(": ").append(errorText(t)).append('\n');
         }
         return sb.toString();
+    }
+
+    private static String replicationText(TableResult t) {
+        return t.replicated()
+                ? "source: " + Replications.describe(t.sourceReplication) + "; target: " + Replications.describe(t.targetReplication)
+                : "not in a replication";
     }
 
     private static String cell(String s) {
@@ -210,7 +257,21 @@ public final class ReportWriter {
         summary.addProperty("rowComparedTables", r.rowComparedTables());
         summary.addProperty("rowDifferingTables", r.rowDifferingTables());
         summary.addProperty("failedTables", r.failedTables());
+        if (r.replicationKnown()) {
+            summary.addProperty("differingInReplication", r.differingInReplication());
+            summary.addProperty("differingOutsideReplication", r.differingOutsideReplication());
+        }
         root.add("summary", summary);
+        if (r.fix != null) {
+            JsonObject fix = new JsonObject();
+            fix.addProperty("path", r.fix.path().toString());
+            fix.addProperty("tables", r.fix.tables());
+            fix.addProperty("deletes", r.fix.deletes());
+            fix.addProperty("updates", r.fix.updates());
+            fix.addProperty("inserts", r.fix.inserts());
+            fix.addProperty("notGenerated", r.fix.notGenerated());
+            root.add("fixScript", fix);
+        }
 
         JsonArray tables = new JsonArray();
         for (TableResult t : r.tables) {
@@ -226,6 +287,12 @@ public final class ReportWriter {
             if (t.rowCompareSkipped != null) {
                 o.addProperty("rowCompareSkipped", t.rowCompareSkipped);
             }
+            if (t.replicationKnown()) {
+                JsonObject repl = new JsonObject();
+                repl.add("source", replicationJson(t.sourceReplication));
+                repl.add("target", replicationJson(t.targetReplication));
+                o.add("replication", repl);
+            }
             if (t.rows != null) {
                 o.add("rows", rowsJson(t.rows));
             }
@@ -233,6 +300,18 @@ public final class ReportWriter {
         }
         root.add("tables", tables);
         return GSON.toJson(root) + "\n";
+    }
+
+    private static JsonArray replicationJson(List<Replications.Item> items) {
+        JsonArray a = new JsonArray();
+        for (Replications.Item i : items) {
+            JsonObject o = new JsonObject();
+            o.addProperty("name", i.replication());
+            o.addProperty("started", i.started());
+            o.addProperty("partial", i.partial());
+            a.add(o);
+        }
+        return a;
     }
 
     private static JsonObject rowsJson(TableResult.Rows rows) {
@@ -248,6 +327,7 @@ public final class ReportWriter {
         o.addProperty("sourceRowsRead", rows.sourceRowsRead);
         o.addProperty("targetRowsRead", rows.targetRowsRead);
         o.addProperty("truncated", rows.truncated);
+        o.addProperty("listLimited", rows.listLimited);
         o.addProperty("millis", rows.millis);
         if (rows.error != null) {
             o.addProperty("error", rows.error);
