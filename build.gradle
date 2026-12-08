@@ -34,6 +34,8 @@ dependencies {
     testImplementation 'org.mockito:mockito-junit-jupiter:5.14.2'
     // Two in-memory databases stand in for the two Altibase servers in the data compare tests.
     testImplementation 'com.h2database:h2:2.2.224'
+    // Real Altibase servers for the integration tests (./gradlew integrationTest; needs Docker).
+    testImplementation 'org.testcontainers:testcontainers:2.0.5'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
@@ -57,7 +59,28 @@ tasks.named('jar') {
     enabled = false
 }
 
+// Fast tests: no Docker needed.
 tasks.named('test', Test) {
-    useJUnitPlatform()
+    useJUnitPlatform {
+        excludeTags 'integration'
+    }
     jvmArgs '-Dnet.bytebuddy.experimental=true'
+}
+
+// Tests against real Altibase servers started by Testcontainers (altibase/a_plus_edition).
+// Skipped, not failed, when Docker is not available. The image is amd64 only, so on
+// Apple Silicon it runs emulated and the first start takes a few minutes.
+tasks.register('integrationTest', Test) {
+    description = 'Runs the tests tagged "integration" against Altibase containers.'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform {
+        includeTags 'integration'
+    }
+    jvmArgs '-Dnet.bytebuddy.experimental=true'
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+    }
+    shouldRunAfter tasks.named('test')
 }

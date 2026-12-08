@@ -37,6 +37,10 @@ jobs:
       - name: Run tests
         run: ./gradlew test --no-daemon
 
+      # Real Altibase servers (altibase/a_plus_edition) started by Testcontainers; the runner has Docker.
+      - name: Run integration tests
+        run: ./gradlew integrationTest --no-daemon
+
       - name: Build JAR
         run: ./gradlew shadowJar --no-daemon -q
 
