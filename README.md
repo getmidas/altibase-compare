@@ -1,8 +1,20 @@
-# altibase-schema-diff
+# altibase-compare
 
-Schema comparison tool for Altibase database clusters. Connects to two servers and reports structural differences side by side.
+Compares two Altibase servers. Two subcommands:
 
-Compares:
+| Command | Compares |
+|---|---|
+| `schema` | the structure: schemas, tables, indexes, constraints, triggers, procedures and functions, sequences, views |
+| `data` | the contents: `count(1)` of every table, and a row based compare of the tables that have more than one row |
+
+Both read only (`SELECT`), take the same connection options and environment variables, write `text`, `markdown` or `json` reports, and exit with `0` (no differences), `2` (differences found) or `1` (error).
+
+```bash
+java -jar altibase-compare.jar schema --source-server <a> --target-server <b>
+java -jar altibase-compare.jar data   --source-server <a> --target-server <b>
+```
+
+`schema` compares:
 
 - Schemas (users)
 - Tables (column names, types, sizes, nullability, defaults)
@@ -19,7 +31,7 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for build instructions and release workflow
 
 ```bash
 ./gradlew shadowJar
-java -jar build/libs/altibase-schema-diff.jar \
+java -jar build/libs/altibase-compare.jar schema \
   --source-server 192.168.1.1 \
   --source-user sys \
   --source-password manager \
@@ -28,12 +40,12 @@ java -jar build/libs/altibase-schema-diff.jar \
   --target-password manager
 ```
 
-## Usage
+## Schema compare
 
 ### CLI arguments
 
 ```bash
-java -jar build/libs/altibase-schema-diff.jar \
+java -jar build/libs/altibase-compare.jar schema \
   --source-server 192.168.1.1 \
   --source-port 20300 \
   --source-user sys \
@@ -58,7 +70,7 @@ export ALTIBASE_TARGET_SERVER=192.168.1.2
 export ALTIBASE_TARGET_USER=sys
 export ALTIBASE_TARGET_PASSWORD=manager
 
-java -jar build/libs/altibase-schema-diff.jar
+java -jar build/libs/altibase-compare.jar schema
 ```
 
 CLI arguments take precedence over environment variables, so you can mix them:
@@ -67,7 +79,7 @@ CLI arguments take precedence over environment variables, so you can mix them:
 export ALTIBASE_SOURCE_PASSWORD=secret123
 export ALTIBASE_TARGET_PASSWORD=secret456
 
-java -jar build/libs/altibase-schema-diff.jar \
+java -jar build/libs/altibase-compare.jar schema \
   --source-server 192.168.1.1 \
   --target-server 192.168.1.2
 ```
@@ -91,7 +103,7 @@ Full list of supported environment variables:
 ### Filtering schemas
 
 ```bash
-java -jar build/libs/altibase-schema-diff.jar \
+java -jar build/libs/altibase-compare.jar schema \
   --source-server 192.168.1.1 \
   --target-server 192.168.1.2 \
   --schemas USER1,USER2
@@ -102,7 +114,7 @@ java -jar build/libs/altibase-schema-diff.jar \
 Schema extraction can be slow on large databases (minutes per server). The cache is split into small parts, one file per schema and object type, and each part is written as soon as it is extracted:
 
 ```
-~/.altibase-schema-diff/cache/<server>_<port>_<db>/
+~/.altibase-compare/schema-cache/<server>_<port>_<db>/
   _schemas.json
   APP_A.tables.json   APP_A.indexes.json   APP_A.constraints.json   APP_A.triggers.json
   APP_A.procedures.json   APP_A.sequences.json   APP_A.views.json
@@ -113,20 +125,20 @@ If a run dies half way (connection lost, timeout, Ctrl-C), everything it finishe
 
 ```bash
 # custom cache directory and TTL
-java -jar build/libs/altibase-schema-diff.jar \
+java -jar build/libs/altibase-compare.jar schema \
   --source-server 192.168.1.1 \
   --target-server 192.168.1.2 \
   --cache-dir /tmp/schema-cache \
   --cache-ttl 7200
 
 # ignore the cached parts but write fresh ones
-java -jar build/libs/altibase-schema-diff.jar ... --refresh-cache
+java -jar build/libs/altibase-compare.jar schema ... --refresh-cache
 
 # skip the cache entirely
-java -jar build/libs/altibase-schema-diff.jar ... --no-cache
+java -jar build/libs/altibase-compare.jar schema ... --no-cache
 ```
 
-Default cache directory: `~/.altibase-schema-diff/cache/`  
+Default cache directory: `~/.altibase-compare/schema-cache/`  
 Default TTL: 3600 seconds (per part)
 
 Cache files from earlier versions (`<server>_<port>_<db>.json`, one file per server) are no longer read and can be deleted.
@@ -142,8 +154,8 @@ Cache files from earlier versions (`<server>_<port>_<db>.json`, one file per ser
 | `json` | Stable structure for tools and scripts |
 
 ```bash
-java -jar build/libs/altibase-schema-diff.jar ... --format markdown > report.md
-java -jar build/libs/altibase-schema-diff.jar ... --format json | jq '.summary'
+java -jar build/libs/altibase-compare.jar schema ... --format markdown > report.md
+java -jar build/libs/altibase-compare.jar schema ... --format json | jq '.summary'
 ```
 
 "Source" is the first server given and "Destination" the second. `--source-label` / `--target-label` (env `ALTIBASE_SOURCE_LABEL` / `ALTIBASE_TARGET_LABEL`) show a name, such as a host name, next to each server's address in the markdown and json reports.
@@ -192,7 +204,41 @@ The json report has this shape (`version` changes only when the shape does):
 | `1` | Connection or extraction error |
 | `2` | Differences detected |
 
-## Example output
+## Data compare
+
+```bash
+java -jar build/libs/altibase-compare.jar data \
+  --source-server 192.168.1.1 \
+  --target-server 192.168.1.2 \
+  --schemas GTPDB --format markdown > data-report.md
+```
+
+1. **count(1)**: `SELECT COUNT(1)` on every table of both sides (the two servers in parallel). Tables whose counts differ, and tables that exist on one side only, are reported.
+2. **Row based compare**: for every table with `count(1) > 1` on either side, both sides are read sorted by primary key and merged in one pass, so memory use does not depend on the table size. Rows only in the source, only in the target, and rows with the same key but different values are reported. A table without a primary key is matched on the whole row.
+
+| Option | Default | |
+|---|---|---|
+| `--schemas A,B` | all non-system | schemas to compare |
+| `--tables T1,S.T2` / `--exclude-tables ...` | | limit the tables (`TABLE` or `SCHEMA.TABLE`) |
+| `--format text\|markdown\|json` | `text` | report format |
+| `--no-row-compare` | | count(1) comparison only |
+| `--row-compare-min-count N` | `1` | row compare tables with more than N rows (`0` also compares single-row tables) |
+| `--only-differing` | | row compare only the tables whose counts differ |
+| `--max-diffs-per-table N` | `100` | stop a table after N differences (`0` = no limit); the report says when it stopped early |
+| `--fetch-size N` | `5000` | JDBC fetch size |
+| `--show-values` | | include column values in the report |
+
+Rows may hold customer data, so by default the report shows the **primary key** of a differing row and the **names** of the changed columns, not the values. Tables without a primary key are identified by a short digest (`row#<hex>`). `--show-values` turns values on; treat such a report accordingly.
+
+Good to know:
+
+- Counts and rows are read at slightly different moments on the two servers, and replication lags. On live systems expect transient differences; re-run, or compare during a quiet period.
+- LOB (`BLOB`/`CLOB`) and spatial columns are left out of the row compare and listed in the report. Columns that exist on one side only are listed too; the rest is compared.
+- The row compare relies on the server sorting the key the way the tool does (NULLs last, numbers by value, strings by code point). If a table's rows come back in an order the tool cannot follow, that table is reported as an error instead of producing false differences. Exit status is `1` when any table could not be compared; the report is still printed.
+- Only `SELECT` statements are issued, and sessions are opened read-only and tagged `altibase-compare-data` in the server's session list.
+- The json report has `"format": "altibase-data-compare"`, a `version`, a `summary` (`total` is the number of tables that differ by count or by row) and one entry per table.
+
+## Example schema output
 
 ```
 === Altibase Schema Diff ===
@@ -243,13 +289,13 @@ The json report has this shape (`version` changes only when the shape does):
 
 ## Docker
 
-Pull from [GitHub Container Registry](https://github.com/f9n/altibase-schema-diff/pkgs/container/altibase-schema-diff):
+Pull from [GitHub Container Registry](https://github.com/getmidas/altibase-compare/pkgs/container/altibase-compare):
 
 ```bash
-docker pull ghcr.io/f9n/altibase-schema-diff:latest
+docker pull ghcr.io/getmidas/altibase-compare:latest
 ```
 
-Or pin to a specific tag: `docker pull ghcr.io/f9n/altibase-schema-diff:v1.0.0`
+Or pin to a specific tag: `docker pull ghcr.io/getmidas/altibase-compare:v1.0.0`
 
 Run with environment variables:
 
@@ -261,20 +307,20 @@ docker run --rm \
   -e ALTIBASE_TARGET_SERVER=192.168.1.2 \
   -e ALTIBASE_TARGET_USER=sys \
   -e ALTIBASE_TARGET_PASSWORD=manager \
-  ghcr.io/f9n/altibase-schema-diff:latest
+  ghcr.io/getmidas/altibase-compare:latest schema
 ```
 
 Or with CLI arguments:
 
 ```bash
-docker run --rm ghcr.io/f9n/altibase-schema-diff:latest \
+docker run --rm ghcr.io/getmidas/altibase-compare:latest schema \
   --source-server 192.168.1.1 \
   --target-server 192.168.1.2 \
   --schemas USER1,USER2 \
   --no-cache
 ```
 
-To build locally: `docker build -t altibase-schema-diff .`
+To build locally: `docker build -t altibase-compare .`
 
 ## Requirements
 

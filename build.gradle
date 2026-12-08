@@ -5,7 +5,7 @@ plugins {
 }
 
 application {
-    mainClass = 'com.f9n.altibase.schemadiff.Main'
+    mainClass = 'com.f9n.altibase.compare.Main'
 }
 
 group = 'com.f9n'
@@ -32,15 +32,17 @@ dependencies {
     testImplementation platform('org.junit:junit-bom:5.11.3')
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testImplementation 'org.mockito:mockito-junit-jupiter:5.14.2'
+    // Two in-memory databases stand in for the two Altibase servers in the data compare tests.
+    testImplementation 'com.h2database:h2:2.2.224'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 shadowJar {
-    archiveBaseName.set('altibase-schema-diff')
+    archiveBaseName.set('altibase-compare')
     archiveClassifier.set('')
     archiveVersion.set('')
     manifest {
-        attributes 'Main-Class': 'com.f9n.altibase.schemadiff.Main',
+        attributes 'Main-Class': 'com.f9n.altibase.compare.Main',
                    'Implementation-Version': project.version
     }
     mergeServiceFiles()

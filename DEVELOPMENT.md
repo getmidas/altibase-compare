@@ -11,7 +11,7 @@
 ./gradlew shadowJar
 ```
 
-Produces `build/libs/altibase-schema-diff.jar` — a fat JAR with all dependencies bundled.
+Produces `build/libs/altibase-compare.jar` — a fat JAR with all dependencies bundled.
 
 ## Test
 
@@ -23,10 +23,10 @@ Uses JUnit 5. Test sources live under `src/test/java/`. CI runs tests on every p
 
 ## Run locally
 
-From a pre-built JAR (download from [Releases](https://github.com/f9n/altibase-schema-diff/releases)):
+From a pre-built JAR (download from [Releases](https://github.com/getmidas/altibase-compare/releases)):
 
 ```bash
-java -jar altibase-schema-diff.jar \
+java -jar altibase-compare.jar schema \
   --source-server <host1> \
   --target-server <host2> \
   --source-user <user> --source-password <password> \
@@ -36,7 +36,7 @@ java -jar altibase-schema-diff.jar \
 From source after `./gradlew shadowJar`:
 
 ```bash
-java -jar build/libs/altibase-schema-diff.jar \
+java -jar build/libs/altibase-compare.jar schema \
   --source-server <host1> \
   --target-server <host2>
 ```
@@ -51,13 +51,13 @@ export ALTIBASE_TARGET_SERVER=<host2>
 export ALTIBASE_TARGET_USER=<user>
 export ALTIBASE_TARGET_PASSWORD=<password>
 
-java -jar build/libs/altibase-schema-diff.jar
+java -jar build/libs/altibase-compare.jar schema
 ```
 
 Or skip the JAR step entirely and run via Gradle:
 
 ```bash
-./gradlew run --args='--source-server <host1> --target-server <host2>'
+./gradlew run --args='schema --source-server <host1> --target-server <host2>'
 ```
 
 ## Logging
@@ -65,7 +65,7 @@ Or skip the JAR step entirely and run via Gradle:
 Output goes to stderr. Use `--debug` or `--trace` for more detail:
 
 ```bash
-java -jar build/libs/altibase-schema-diff.jar --debug \
+java -jar build/libs/altibase-compare.jar schema --debug \
   --source-server <host1> --target-server <host2>
 ```
 
@@ -83,4 +83,4 @@ Push a version tag to trigger the release pipeline (`.github/workflows/release.y
 git tag v1.0.0 && git push origin v1.0.0
 ```
 
-This builds the fat JAR, attaches it to a GitHub Release, and pushes the Docker image to [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) as `ghcr.io/<owner>/altibase-schema-diff:<tag>`.
+This builds the fat JAR, attaches it to a GitHub Release, and pushes the Docker image to [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) as `ghcr.io/<owner>/altibase-compare:<tag>`.
