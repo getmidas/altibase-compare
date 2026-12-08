@@ -62,15 +62,46 @@ public final class DataOptions {
         for (String p : patterns) {
             int dot = p.indexOf('.');
             if (dot < 0) {
-                if (p.equalsIgnoreCase(t.name())) {
+                if (globMatches(p, t.name())) {
                     return true;
                 }
-            } else if (p.substring(0, dot).equalsIgnoreCase(t.schema())
-                    && p.substring(dot + 1).equalsIgnoreCase(t.name())) {
+            } else if (globMatches(p.substring(0, dot), t.schema())
+                    && globMatches(p.substring(dot + 1), t.name())) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Case-insensitive glob: {@code *} matches any run of characters (also none), {@code ?} exactly one.
+     * Everything else is literal, including {@code _} and {@code %} (unlike SQL LIKE).
+     */
+    static boolean globMatches(String pattern, String text) {
+        String p = pattern.toUpperCase(Locale.ROOT);
+        String s = text.toUpperCase(Locale.ROOT);
+        int pi = 0;
+        int si = 0;
+        int star = -1; // position of the last '*' in the pattern
+        int resume = 0; // where in the text that '*' currently stops matching
+        while (si < s.length()) {
+            if (pi < p.length() && (p.charAt(pi) == '?' || p.charAt(pi) == s.charAt(si))) {
+                pi++;
+                si++;
+            } else if (pi < p.length() && p.charAt(pi) == '*') {
+                star = pi++;
+                resume = si;
+            } else if (star >= 0) {
+                pi = star + 1;
+                si = ++resume;
+            } else {
+                return false;
+            }
+        }
+        while (pi < p.length() && p.charAt(pi) == '*') {
+            pi++;
+        }
+        return pi == p.length();
     }
 
     String schemaDescription() {

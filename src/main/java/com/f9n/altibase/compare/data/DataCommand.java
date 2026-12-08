@@ -44,10 +44,10 @@ public class DataCommand implements Callable<Integer> {
     @Option(names = {"--schemas"}, description = "Comma-separated list of schemas to compare (default: all non-system)", split = ",")
     private List<String> schemas = List.of();
 
-    @Option(names = {"--tables"}, description = "Only these tables: TABLE or SCHEMA.TABLE, comma-separated", split = ",")
+    @Option(names = {"--tables"}, description = "Only these tables: TABLE or SCHEMA.TABLE, comma-separated; * and ? are wildcards (quote them in the shell)", split = ",")
     private List<String> tables = List.of();
 
-    @Option(names = {"--exclude-tables"}, description = "Leave these tables out: TABLE or SCHEMA.TABLE, comma-separated", split = ",")
+    @Option(names = {"--exclude-tables"}, description = "Leave these tables out: TABLE or SCHEMA.TABLE, comma-separated; * and ? are wildcards, e.g. 'POSITION_*_MONDAY' (quote them in the shell)", split = ",")
     private List<String> excludeTables = List.of();
 
     @Option(names = {"--format"}, description = "Report format: text (default), markdown or json", defaultValue = "${ALTIBASE_FORMAT:-text}")

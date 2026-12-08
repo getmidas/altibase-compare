@@ -219,7 +219,7 @@ java -jar build/libs/altibase-compare.jar data \
 | Option | Default | |
 |---|---|---|
 | `--schemas A,B` | all non-system | schemas to compare |
-| `--tables T1,S.T2` / `--exclude-tables ...` | | limit the tables (`TABLE` or `SCHEMA.TABLE`) |
+| `--tables T1,S.T2` / `--exclude-tables ...` | | limit the tables (`TABLE` or `SCHEMA.TABLE`); `*` and `?` are wildcards, e.g. `--exclude-tables 'POSITION_*_MONDAY,GTPDB.*_HISTORY'` (quote them so the shell leaves them alone; `_` is a plain character) |
 | `--format text\|markdown\|json` | `text` | report format |
 | `--no-row-compare` | | count(1) comparison only |
 | `--row-compare-min-count N` | `1` | row compare tables with more than N rows (`0` also compares single-row tables) |
