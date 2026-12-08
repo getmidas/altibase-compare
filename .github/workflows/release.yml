@@ -47,7 +47,7 @@ jobs:
       - name: Upload JAR to Release
         uses: softprops/action-gh-release@v2
         with:
-          files: build/libs/altibase-schema-diff.jar
+          files: build/libs/altibase-compare.jar
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -63,7 +63,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/altibase-schema-diff
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/altibase-compare
           tags: type=ref,event=tag
 
       - name: Build and push Docker image

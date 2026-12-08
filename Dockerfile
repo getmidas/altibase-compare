@@ -6,5 +6,5 @@ RUN gradle shadowJar --no-daemon -q
 
 FROM eclipse-temurin:25-jre-jammy AS runtime
 WORKDIR /app
-COPY --from=builder /build/build/libs/altibase-schema-diff.jar /app/
-ENTRYPOINT ["java", "-jar", "/app/altibase-schema-diff.jar"]
+COPY --from=builder /build/build/libs/altibase-compare.jar /app/
+ENTRYPOINT ["java", "-jar", "/app/altibase-compare.jar"]

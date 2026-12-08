@@ -37,11 +37,15 @@ jobs:
       - name: Run tests
         run: ./gradlew test --no-daemon
 
+      # Real Altibase servers (altibase/a_plus_edition) started by Testcontainers; the runner has Docker.
+      - name: Run integration tests
+        run: ./gradlew integrationTest --no-daemon
+
       - name: Build JAR
         run: ./gradlew shadowJar --no-daemon -q
 
       - name: Upload JAR artifact
         uses: actions/upload-artifact@v4
         with:
-          name: altibase-schema-diff-jar
-          path: build/libs/altibase-schema-diff.jar
+          name: altibase-compare-jar
+          path: build/libs/altibase-compare.jar
